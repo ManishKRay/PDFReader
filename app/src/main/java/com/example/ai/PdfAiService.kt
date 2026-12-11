@@ -135,7 +135,7 @@ class PdfAiService {
     private val primaryBlockTranslateModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-4-hydrogen",
-            generationConfig = blockTranslationConfig(ThinkingLevel.MINIMAL)
+            generationConfig = blockTranslationConfig(ThinkingLevel.LOW)
         )
     }
 
@@ -412,9 +412,13 @@ class PdfAiService {
     suspend fun generateStudyGuideStream(
         documentTitle: String,
         documentText: String,
+        pageBitmap: Bitmap? = null,
         onChunk: (String) -> Unit
     ): String {
         val prompt = content {
+            if (pageBitmap != null && documentText.trim().length < 220) {
+                image(pageBitmap)
+            }
             text(
                 "Create a well-structured Study Guide for '$documentTitle'. Include:\n" +
                     "1) Overview\n2) Key Concepts & Definitions (bulleted)\n3) Important Facts / Formulas / Dates\n4) 3 Review Questions.\n\n" +
@@ -427,9 +431,13 @@ class PdfAiService {
     suspend fun generateMindMapStream(
         documentTitle: String,
         documentText: String,
+        pageBitmap: Bitmap? = null,
         onChunk: (String) -> Unit
     ): String {
         val prompt = content {
+            if (pageBitmap != null && documentText.trim().length < 220) {
+                image(pageBitmap)
+            }
             text(
                 "Create a crisp visual text Mind Map of '$documentTitle' using indented tree branches (├──, └──, │) " +
                     "showing the Central Topic, 4-6 Major Branches, and concise child nodes connecting all key ideas:\n\n" +
@@ -442,9 +450,13 @@ class PdfAiService {
     suspend fun generateQuizStream(
         documentTitle: String,
         documentText: String,
+        pageBitmap: Bitmap? = null,
         onChunk: (String) -> Unit
     ): String {
         val prompt = content {
+            if (pageBitmap != null && documentText.trim().length < 220) {
+                image(pageBitmap)
+            }
             text(
                 "Create a 5-question multiple-choice practice Quiz based on '$documentTitle'. " +
                     "Format each question with options A, B, C, D, and place a clear Answer Key with 1-sentence explanations at the bottom:\n\n" +
@@ -457,9 +469,13 @@ class PdfAiService {
     suspend fun generatePodcastScriptStream(
         documentTitle: String,
         documentText: String,
+        pageBitmap: Bitmap? = null,
         onChunk: (String) -> Unit
     ): String {
         val prompt = content {
+            if (pageBitmap != null && documentText.trim().length < 220) {
+                image(pageBitmap)
+            }
             text(
                 "Turn '$documentTitle' into an engaging 2-minute spoken audio recap podcast script that sounds natural when read aloud. " +
                     "Keep sentences smooth, clear, and conversational without markdown symbols:\n\n" +
@@ -483,8 +499,8 @@ class PdfAiService {
         return list.firstOrNull() ?: ExtractedKeyWord(
             word = word,
             partOfSpeech = "Word",
-            englishMeaning = "Meaning not found.",
-            translatedMeaning = word,
+            englishMeaning = "",
+            translatedMeaning = "",
             topicTag = "",
             exampleSentence = ""
         )
@@ -492,18 +508,26 @@ class PdfAiService {
 
     suspend fun extractKeyWords(
         documentText: String,
-        targetLanguageName: String
+        targetLanguageName: String,
+        pageBitmap: Bitmap? = null
     ): List<ExtractedKeyWord> {
-        val prompt = "Extract 6 to 8 high-value vocabulary or key domain words from the following text. " +
-            "For every word, provide 2-3 concise English meanings separated by commas AND 2-3 natural $targetLanguageName meanings (in native script, e.g. Devanagari for Hindi) separated by commas:\n\n" +
-            documentText.take(12_000)
+        val promptContent = content {
+            if (pageBitmap != null && documentText.trim().length < 220) {
+                image(pageBitmap)
+            }
+            text(
+                "Extract 6 to 8 high-value vocabulary or key domain words from the following content. " +
+                    "For every word, provide 2-3 concise English meanings separated by commas AND 2-3 natural $targetLanguageName meanings (in native script, e.g. Devanagari for Hindi) separated by commas:\n\n" +
+                    documentText.take(12_000)
+            )
+        }
 
         val jsonString = runWithFallback(
             primary = primaryKeywordModel,
             fallback = fallbackKeywordModel
         ) { model ->
             val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
+            model.generateContentStream(promptContent).collect { chunk ->
                 buffer.append(chunk.text.orEmpty())
             }
             buffer.toString()

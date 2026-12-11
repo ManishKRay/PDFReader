@@ -476,11 +476,10 @@ fun InteractiveAnnotationCanvasOverlay(
             }
         }
 
-        // Vector Canvas Layer — Offscreen compositing ensures BlendMode.Multiply keeps PDF ink razor sharp!
+        // Vector Canvas Layer — draws directly into parent PdfPageCanvasItem offscreen layer so BlendMode.Multiply keeps black PDF ink razor sharp!
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                 .then(pointerMod)
         ) {
             val w = size.width
@@ -493,21 +492,22 @@ fun InteractiveAnnotationCanvasOverlay(
                 val rh = ann.heightNorm * h
                 val color = Color(ann.colorArgb.toInt())
                 val solidColor = Color((ann.colorArgb.toInt()) or 0xFF000000.toInt())
+                val colorAlpha = (((ann.colorArgb ushr 24) and 0xFFL).toFloat() / 255f).coerceIn(0.25f, 1.0f)
                 val annStrokeWidth = parseStrokeWidth(ann.extraPathOrLabel, 5.5f)
 
                 when (type) {
                     AnnotationType.HIGHLIGHT -> {
                         if (isDarkPaperFilter) {
                             drawRoundRect(
-                                color = solidColor.copy(alpha = 0.42f),
+                                color = solidColor.copy(alpha = (colorAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
                                 topLeft = Offset(left, top),
                                 size = Size(rw, rh),
                                 cornerRadius = CornerRadius(3f, 3f)
                             )
                         } else {
-                            // Multiply mode keeps black PDF text underneath 100% sharp & vivid like screenshots!
+                            // Multiply directly against the PDF bitmap in the parent offscreen layer: white turns vivid highlighter color, black text stays 100% pure crisp black!
                             drawRoundRect(
-                                color = color,
+                                color = solidColor.copy(alpha = colorAlpha),
                                 topLeft = Offset(left, top),
                                 size = Size(rw, rh),
                                 cornerRadius = CornerRadius(3f, 3f),
@@ -516,17 +516,18 @@ fun InteractiveAnnotationCanvasOverlay(
                         }
                     }
                     AnnotationType.UNDERLINE -> {
-                        val lineW = parseStrokeWidth(ann.extraPathOrLabel, 3.6f)
+                        val lineW = parseStrokeWidth(ann.extraPathOrLabel, 2.6f)
+                        val underY = (top + rh + 1.2f).coerceAtMost(h - 1f)
                         drawLine(
                             color = solidColor,
-                            start = Offset(left, top + rh),
-                            end = Offset(left + rw, top + rh),
+                            start = Offset(left, underY),
+                            end = Offset(left + rw, underY),
                             strokeWidth = lineW,
                             cap = StrokeCap.Round
                         )
                     }
                     AnnotationType.STRIKETHROUGH -> {
-                        val lineW = parseStrokeWidth(ann.extraPathOrLabel, 3.4f)
+                        val lineW = parseStrokeWidth(ann.extraPathOrLabel, 2.6f)
                         val midY = top + rh * 0.54f
                         drawLine(
                             color = solidColor,
@@ -633,8 +634,8 @@ fun InteractiveAnnotationCanvasOverlay(
                         endY = (e.y / h).coerceIn(0f, 1f),
                         isSingleTap = distPx < 16f
                     )
-                    val rawCol = Color(activeColorArgb.toInt())
                     val solidCol = Color((activeColorArgb.toInt()) or 0xFF000000.toInt())
+                    val colAlpha = (((activeColorArgb ushr 24) and 0xFFL).toFloat() / 255f).coerceIn(0.25f, 1.0f)
                     previewLines.forEach { box ->
                         val bl = box.leftNorm * w
                         val bt = box.topNorm * h
@@ -644,14 +645,14 @@ fun InteractiveAnnotationCanvasOverlay(
                             EditorToolMode.HIGHLIGHT -> {
                                 if (isDarkPaperFilter) {
                                     drawRoundRect(
-                                        color = solidCol.copy(alpha = 0.42f),
+                                        color = solidCol.copy(alpha = (colAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
                                         topLeft = Offset(bl, bt),
                                         size = Size(bw, bh),
                                         cornerRadius = CornerRadius(3f, 3f)
                                     )
                                 } else {
                                     drawRoundRect(
-                                        color = rawCol,
+                                        color = solidCol.copy(alpha = colAlpha),
                                         topLeft = Offset(bl, bt),
                                         size = Size(bw, bh),
                                         cornerRadius = CornerRadius(3f, 3f),
@@ -659,20 +660,23 @@ fun InteractiveAnnotationCanvasOverlay(
                                     )
                                 }
                             }
-                            EditorToolMode.UNDERLINE -> drawLine(
-                                color = solidCol,
-                                start = Offset(bl, bt + bh),
-                                end = Offset(bl + bw, bt + bh),
-                                strokeWidth = 3.6f,
-                                cap = StrokeCap.Round
-                            )
+                            EditorToolMode.UNDERLINE -> {
+                                val underY = (bt + bh + 1.2f).coerceAtMost(h - 1f)
+                                drawLine(
+                                    color = solidCol,
+                                    start = Offset(bl, underY),
+                                    end = Offset(bl + bw, underY),
+                                    strokeWidth = 2.6f,
+                                    cap = StrokeCap.Round
+                                )
+                            }
                             EditorToolMode.STRIKETHROUGH -> {
                                 val midY = bt + bh * 0.54f
                                 drawLine(
                                     color = solidCol,
                                     start = Offset(bl, midY),
                                     end = Offset(bl + bw, midY),
-                                    strokeWidth = 3.4f,
+                                    strokeWidth = 2.6f,
                                     cap = StrokeCap.Round
                                 )
                             }

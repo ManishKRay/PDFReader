@@ -20,14 +20,19 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.TableChart
@@ -37,6 +42,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,11 +66,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.OfflineDictionary
 import com.example.data.SupportedLanguage
 import com.example.data.VocabWordEntity
+import com.example.viewmodel.WordLookupState
 
 private enum class VocabularyMode(val label: String) {
     WORDS("Words"),
@@ -76,14 +84,17 @@ private enum class VocabularyMode(val label: String) {
 fun VocabVaultScreen(
     words: List<VocabWordEntity>,
     language: SupportedLanguage,
+    onlineLookup: WordLookupState? = null,
     resumePdfLabel: String? = null,
     onResumePdf: (() -> Unit)? = null,
+    onLookupOnline: (String) -> Unit = {},
+    onClearOnlineLookup: () -> Unit = {},
+    onRefreshWordOnline: (VocabWordEntity) -> Unit = {},
     onSpeakWord: (String) -> Unit,
     onSaveWord: (String, String, String, String, String, String) -> Unit,
     onReviewSpacedRep: (VocabWordEntity, Int) -> Unit,
     onDeleteWord: (Long) -> Unit,
-    onExport: (String) -> Unit,
-    onStartVoiceRevision: () -> Unit
+    onExport: (String) -> Unit
 ) {
     var mode by remember { mutableStateOf(VocabularyMode.WORDS) }
     var search by remember { mutableStateOf("") }
@@ -146,17 +157,11 @@ fun VocabVaultScreen(
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "ENGLISH & ${language.displayName.uppercase()} • ${words.size} WORDS",
+                    "ONLINE DICTIONARY • ${language.displayName.uppercase()} • ${words.size}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary
                 )
                 Text("Vocabulary", style = MaterialTheme.typography.headlineMedium)
-            }
-            IconButton(
-                onClick = onStartVoiceRevision,
-                modifier = Modifier.testTag("vocab_voice_revision_button")
-            ) {
-                Icon(Icons.Default.RecordVoiceOver, contentDescription = "Voice Vocabulary Revision", tint = MaterialTheme.colorScheme.primary)
             }
             IconButton(
                 onClick = { showAddDialog = true },
@@ -210,19 +215,127 @@ fun VocabVaultScreen(
                     }
                 }
 
-                // Offline Dictionary & Vocabulary Search
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = { Text("Search vocabulary or look up a word…") },
-                    leadingIcon = { Icon(Icons.Default.Search, null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth().testTag("vocab_search_input")
-                )
+                // Online Dictionary & Vocabulary Search
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = {
+                            search = it
+                            if (it.isBlank()) onClearOnlineLookup()
+                        },
+                        placeholder = { Text("Search or look up online…") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        trailingIcon = {
+                            if (search.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    search = ""
+                                    onClearOnlineLookup()
+                                }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                if (search.trim().length >= 2) onLookupOnline(search.trim())
+                            }
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("vocab_search_input")
+                    )
+                    if (search.trim().length >= 2) {
+                        Button(
+                            onClick = { onLookupOnline(search.trim()) },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                            modifier = Modifier.testTag("vocab_online_lookup_button")
+                        ) {
+                            Icon(Icons.Default.Language, contentDescription = "Look up online", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
 
-                // Instant Offline Dictionary Match Card
-                if (offlineDictMatch != null) {
+                // Live Online Dictionary Lookup Result Card
+                if (onlineLookup != null) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vocab_online_lookup_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "${onlineLookup.word} (${onlineLookup.partOfSpeech})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (onlineLookup.isAiEnriching) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                IconButton(onClick = { onSpeakWord(onlineLookup.word) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = onClearOnlineLookup, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Close lookup", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            if (onlineLookup.translatedMeaning.isNotBlank()) {
+                                Text(
+                                    text = "${language.displayName}: ${onlineLookup.translatedMeaning}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Text(
+                                text = "English: ${onlineLookup.englishMeaning}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            if (onlineLookup.exampleSentence.isNotBlank()) {
+                                Text(
+                                    text = "\"${onlineLookup.exampleSentence}\"",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (!onlineLookup.isAiEnriching) {
+                                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = {
+                                            onSaveWord(
+                                                onlineLookup.word,
+                                                onlineLookup.partOfSpeech,
+                                                onlineLookup.englishMeaning,
+                                                onlineLookup.translatedMeaning.ifBlank { onlineLookup.englishMeaning },
+                                                onlineLookup.topicTag,
+                                                onlineLookup.exampleSentence
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("vocab_save_online_lookup_button")
+                                    ) {
+                                        Text("Save")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (offlineDictMatch != null) {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
@@ -266,7 +379,7 @@ fun VocabVaultScreen(
                     }
                 }
 
-                // Clean Word List: Serial #, Word, Word Type, Hindi/Selected Language Meanings, English Meanings
+                // Clean Word List: Serial #, Word, Word Type, Selected Language & English Meanings + 1-Tap Online Refresh
                 if (filteredWords.isEmpty()) {
                     Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Text(
@@ -313,6 +426,9 @@ fun VocabVaultScreen(
                                             )
                                         }
                                         Spacer(Modifier.weight(1f))
+                                        IconButton(onClick = { onRefreshWordOnline(item) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Refresh, contentDescription = "Refresh online meaning", modifier = Modifier.size(18.dp))
+                                        }
                                         IconButton(onClick = { onSpeakWord(item.word) }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce", modifier = Modifier.size(18.dp))
                                         }

@@ -135,7 +135,6 @@ fun ToolsHubScreen(
     onDismissScanPreview: () -> Unit,
     onConfirmScanPerspective: (Bitmap, List<Pair<Float, Float>>, Boolean, String) -> Unit,
     onPickImagesToPdf: () -> Unit,
-    onCreateBlankPdf: (String, Int, BlankPageTemplate, String) -> Unit,
     onMergePdfs: (List<Long>, String) -> Unit,
     onOrganizeOrSplit: (DocumentEntity, List<PageOrganizerItem>, String) -> Unit,
     onCompressPdf: (DocumentEntity, Int) -> Unit,
@@ -162,7 +161,6 @@ fun ToolsHubScreen(
     val unlockedPdfs = remember(pdfDocs) { pdfDocs.filter { !it.isPasswordLocked } }
 
     var selectedCategory by remember { mutableStateOf(ToolCategory.ALL) }
-    var showCreateBlank by remember { mutableStateOf(false) }
     var showMergeDialog by remember { mutableStateOf(false) }
     var showOrganizerDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
@@ -344,7 +342,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "set_password",
                 title = "Set password",
-                subtitle = "Protect or unlock PDFs locally with AES-256 encryption",
+                subtitle = "",
                 icon = Icons.Default.Lock,
                 accent = Color(0xFF818CF8),
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
@@ -352,19 +350,9 @@ fun ToolsHubScreen(
                 onClick = { showLockDialog = true }
             ),
             HubToolItem(
-                id = "scan_pdf",
-                title = "Camera scanner",
-                subtitle = "Capture pages with auto-crop and perspective fix",
-                icon = Icons.Default.DocumentScanner,
-                accent = Color(0xFFF59E0B),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CREATE),
-                testTag = "tool_camera_scanner",
-                onClick = onLaunchCameraScan
-            ),
-            HubToolItem(
                 id = "images_to_pdf",
                 title = "Images to PDF",
-                subtitle = "Combine multiple gallery photos into one PDF",
+                subtitle = "",
                 icon = Icons.Default.Image,
                 accent = Color(0xFFFB923C),
                 categories = setOf(ToolCategory.ALL, ToolCategory.CREATE, ToolCategory.CONVERT),
@@ -372,29 +360,9 @@ fun ToolsHubScreen(
                 onClick = onPickImagesToPdf
             ),
             HubToolItem(
-                id = "blank_pdf",
-                title = "Create blank PDF",
-                subtitle = "Start with blank, ruled, grid, or Cornell study pages",
-                icon = Icons.AutoMirrored.Filled.NoteAdd,
-                accent = Color(0xFF3B82F6),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CREATE),
-                testTag = "tool_blank_pdf",
-                onClick = { showCreateBlank = true }
-            ),
-            HubToolItem(
-                id = "edit_image",
-                title = "Crop & fix photo",
-                subtitle = "Adjust corners and enhance skewed document photos",
-                icon = Icons.Default.Crop,
-                accent = Color(0xFFF97316),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CREATE, ToolCategory.EDIT),
-                testTag = "tool_perspective_photo",
-                onClick = onPickImageForPerspectiveScan
-            ),
-            HubToolItem(
                 id = "read_aloud",
                 title = "Read aloud",
-                subtitle = "Listen to your PDF hands-free with audiobook voices",
+                subtitle = "",
                 icon = Icons.Default.Headphones,
                 accent = Color(0xFF38BDF8),
                 categories = setOf(ToolCategory.ALL, ToolCategory.READ),
@@ -404,7 +372,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "reading_mode",
                 title = "Reading Mode",
-                subtitle = "Reflow PDF text for effortless Kindle-style reading",
+                subtitle = "",
                 icon = Icons.AutoMirrored.Filled.ChromeReaderMode,
                 accent = Color(0xFFE6C78E),
                 categories = setOf(ToolCategory.ALL, ToolCategory.READ),
@@ -414,22 +382,12 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "vocab_flashcards",
                 title = "Vocabulary cards",
-                subtitle = "Review saved English & Hindi words with flashcards",
+                subtitle = "",
                 icon = Icons.Default.Translate,
                 accent = Color(0xFF22C55E),
                 categories = setOf(ToolCategory.ALL, ToolCategory.READ, ToolCategory.AI_STUDY),
                 testTag = "tool_vocab_cards",
                 onClick = onOpenVocabFlashcards
-            ),
-            HubToolItem(
-                id = "zip_backup",
-                title = "ZIP backup",
-                subtitle = "Export a complete local archive of your PDFs & words",
-                icon = Icons.Default.CloudUpload,
-                accent = Color(0xFF94A3B8),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CONVERT),
-                testTag = "tool_zip_backup",
-                onClick = onCreateZipBackup
             )
         )
     }
@@ -522,16 +480,6 @@ fun ToolsHubScreen(
             }
             item { Spacer(Modifier.height(16.dp)) }
         }
-    }
-
-    if (showCreateBlank) {
-        CreateBlankPdfDialog(
-            onDismiss = { showCreateBlank = false },
-            onCreate = { title, pages, template, notes ->
-                showCreateBlank = false
-                onCreateBlankPdf(title, pages, template, notes)
-            }
-        )
     }
 
     if (showMergeDialog) {
@@ -635,7 +583,7 @@ private fun ModernToolCard(
     Surface(
         onClick = tool.onClick,
         modifier = modifier
-            .height(152.dp)
+            .height(106.dp)
             .testTag(tool.testTag),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -650,7 +598,7 @@ private fun ModernToolCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(42.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(tool.accent.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
@@ -659,25 +607,16 @@ private fun ModernToolCard(
                     imageVector = tool.icon,
                     contentDescription = tool.title,
                     tint = tool.accent,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = tool.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = tool.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(
+                text = tool.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

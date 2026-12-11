@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -55,7 +56,9 @@ data class UserSettings(
     val autoPageTurnOnAudio: Boolean = true,
     val smartAudioTextCleaning: Boolean = true,
     val biometricGlobalEnabled: Boolean = false,
-    val gridViewEnabled: Boolean = false
+    val gridViewEnabled: Boolean = false,
+    val pinnedFolders: Set<String> = emptySet(),
+    val syncedDriveFolders: Set<String> = emptySet()
 )
 
 class SettingsRepository(private val context: Context) {
@@ -79,6 +82,8 @@ class SettingsRepository(private val context: Context) {
         val SMART_CLEAN = booleanPreferencesKey("smart_clean")
         val BIOMETRIC_GLOBAL = booleanPreferencesKey("biometric_global")
         val GRID_VIEW = booleanPreferencesKey("grid_view")
+        val PINNED_FOLDERS = stringSetPreferencesKey("pinned_folders")
+        val SYNCED_DRIVE_FOLDERS = stringSetPreferencesKey("synced_drive_folders")
     }
 
     val settingsFlow: Flow<UserSettings> = context.folioDataStore.data.map { prefs ->
@@ -104,7 +109,9 @@ class SettingsRepository(private val context: Context) {
             autoPageTurnOnAudio = prefs[Keys.AUTO_PAGE_TURN] ?: true,
             smartAudioTextCleaning = prefs[Keys.SMART_CLEAN] ?: true,
             biometricGlobalEnabled = prefs[Keys.BIOMETRIC_GLOBAL] ?: false,
-            gridViewEnabled = prefs[Keys.GRID_VIEW] ?: false
+            gridViewEnabled = prefs[Keys.GRID_VIEW] ?: false,
+            pinnedFolders = prefs[Keys.PINNED_FOLDERS] ?: emptySet(),
+            syncedDriveFolders = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
         )
     }
 
@@ -199,5 +206,41 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setGridView(enabled: Boolean) {
         context.folioDataStore.edit { it[Keys.GRID_VIEW] = enabled }
+    }
+
+    suspend fun togglePinnedFolder(folderName: String) {
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
+            prefs[Keys.PINNED_FOLDERS] = if (folderName in current) current - folderName else current + folderName
+        }
+    }
+
+    suspend fun setFolderPinned(folderName: String, pinned: Boolean) {
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
+            prefs[Keys.PINNED_FOLDERS] = if (pinned) current + folderName else current - folderName
+        }
+    }
+
+    suspend fun saveSyncedDriveFolder(driveFolderId: String, localFolderName: String) {
+        val encoded = "$driveFolderId|$localFolderName"
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
+            val filtered = current.filterNot { it.startsWith("$driveFolderId|") }.toSet()
+            prefs[Keys.SYNCED_DRIVE_FOLDERS] = filtered + encoded
+            val pinned = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
+            prefs[Keys.PINNED_FOLDERS] = pinned + localFolderName
+        }
+    }
+
+    suspend fun removeFolderMetadata(localFolderName: String) {
+        context.folioDataStore.edit { prefs ->
+            val currentPinned = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
+            prefs[Keys.PINNED_FOLDERS] = currentPinned - localFolderName
+            val currentSynced = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
+            prefs[Keys.SYNCED_DRIVE_FOLDERS] = currentSynced.filterNot {
+                it.substringAfter('|', "") == localFolderName
+            }.toSet()
+        }
     }
 }

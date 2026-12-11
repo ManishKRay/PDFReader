@@ -122,7 +122,6 @@ fun AudiobookBottomSheet(
     onOpenAiAssistant: () -> Unit = {},
     onDismiss: () -> Unit,
     onStartPageRead: () -> Unit,
-    onStartVocabRevision: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPrevSentence: () -> Unit,
     onNextSentence: () -> Unit,
@@ -211,10 +210,6 @@ fun AudiobookBottomSheet(
                 onSleepTimerSelect = onSleepTimerSelect,
                 onToggleSmartClean = onToggleSmartClean,
                 onToggleAutoPageTurn = onToggleAutoPageTurn,
-                onStartVocabRevision = {
-                    onStartVocabRevision()
-                    subView = AudiobookSubView.PLAYER
-                },
                 onStop = {
                     onStop()
                     onDismiss()
@@ -770,7 +765,6 @@ private fun MinimalistAudioOptionsView(
     onSleepTimerSelect: (Int) -> Unit,
     onToggleSmartClean: (Boolean) -> Unit,
     onToggleAutoPageTurn: (Boolean) -> Unit,
-    onStartVocabRevision: () -> Unit,
     onStop: () -> Unit
 ) {
     Column(
@@ -830,21 +824,11 @@ private fun MinimalistAudioOptionsView(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = onStartVocabRevision,
-                modifier = Modifier.weight(1f).testTag("audiobook_vocab_revision_button")
-            ) {
-                Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Vocab Revision", color = sheetInk)
-            }
-            OutlinedButton(
-                onClick = onStop,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Stop Reading", color = sheetSubtle)
-            }
+        OutlinedButton(
+            onClick = onStop,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Stop Reading", color = sheetSubtle)
         }
     }
 }

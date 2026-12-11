@@ -1,7 +1,10 @@
 package com.example.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,12 +12,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -31,17 +41,24 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChatBubbleOutline
-import androidx.compose.material.icons.filled.Contrast
-import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Quiz
@@ -53,25 +70,38 @@ import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewAgenda
-import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -315,18 +345,6 @@ internal fun ReaderViewSettingsSheet(
                 Text("Full-Screen Mode", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                 Switch(checked = isFullScreen, onCheckedChange = { onToggleFullScreen() })
             }
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Crop, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(12.dp))
-                Text("Margin Auto-Crop", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                Switch(checked = settings.autoCropMargins, onCheckedChange = onToggleAutoCrop)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Contrast, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(12.dp))
-                Text("Scanned Contrast Booster", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                Switch(checked = settings.contrastBooster, onCheckedChange = onToggleContrast)
-            }
         }
     }
 }
@@ -411,15 +429,22 @@ internal fun ReaderOptionsBottomSheet(
     doc: DocumentEntity,
     annotationsCount: Int,
     isAutoScrolling: Boolean,
+    driveSyncBadgeText: String = "",
     onToggleFavorite: () -> Unit,
     onPrint: () -> Unit,
     onOpenViewSettings: () -> Unit,
+    onOpenPages: () -> Unit,
     onToggleFullScreen: () -> Unit,
     onOpenVocabulary: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onOpenComments: () -> Unit,
     onAddBookmark: () -> Unit,
     onOpenEditPdf: () -> Unit,
+    onOpenExportAs: () -> Unit,
+    onCompressPdf: () -> Unit,
+    onCombineFiles: () -> Unit,
+    onSetPassword: () -> Unit,
+    onSetAsDefaultViewer: () -> Unit,
     onOpenNewWindow: () -> Unit,
     onTranslateWholePdf: () -> Unit,
     onToggleAutoScroll: () -> Unit,
@@ -429,8 +454,11 @@ internal fun ReaderOptionsBottomSheet(
     onAskAi: () -> Unit,
     onCreateStudyGuide: () -> Unit,
     onGeneratePodcast: () -> Unit,
+    onSaveCopy: () -> Unit,
+    onSaveToGoogleDrive: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isDriveBacked = doc.driveFileId.isNotBlank()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -439,7 +467,7 @@ internal fun ReaderOptionsBottomSheet(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp)
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 32.dp)
         ) {
             item {
                 Row(
@@ -456,11 +484,30 @@ internal fun ReaderOptionsBottomSheet(
                         )
                         val kb = (doc.fileSizeBytes / 1024).coerceAtLeast(1)
                         val sizeStr = if (kb >= 1024) String.format("%.1f MB", kb / 1024f) else "$kb KB"
-                        Text(
-                            "${doc.format} • ${doc.pageCount} pages • $sizeStr",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "${doc.format} • ${doc.pageCount} pages • $sizeStr",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (isDriveBacked) {
+                                Icon(
+                                    Icons.Default.CloudDone,
+                                    contentDescription = "Google Drive synced",
+                                    tint = Color(0xFF10B981),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    driveSyncBadgeText.ifBlank { "Drive Sync" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF10B981),
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                     IconButton(onClick = { onDismiss(); onPrint() }) {
                         Icon(Icons.Default.Print, contentDescription = "Print")
@@ -477,26 +524,309 @@ internal fun ReaderOptionsBottomSheet(
             }
 
             item {
-                SheetActionRow(Icons.Default.AutoStories, "View & Kindle settings", hasChevron = true) { onDismiss(); onOpenViewSettings() }
-                SheetActionRow(Icons.Default.Fullscreen, "Full-Screen View") { onDismiss(); onToggleFullScreen() }
-                SheetActionRow(Icons.Default.Abc, "Vocabulary Vault", hasChevron = true) { onDismiss(); onOpenVocabulary() }
-                SheetActionRow(Icons.Default.Bookmarks, "Bookmarks & TOC", hasChevron = true) { onDismiss(); onOpenBookmarks() }
-                SheetActionRow(Icons.Default.ChatBubbleOutline, "Comment List ($annotationsCount)", hasChevron = true) { onDismiss(); onOpenComments() }
-                SheetActionRow(Icons.Default.BookmarkAdd, "Add bookmark") { onDismiss(); onAddBookmark() }
-                SheetActionRow(Icons.Default.Edit, "Edit PDF") { onDismiss(); onOpenEditPdf() }
-                SheetActionRow(Icons.Default.OpenInNew, "Open another PDF window") { onDismiss(); onOpenNewWindow() }
-                SheetActionRow(Icons.Default.Translate, "Translate whole PDF") { onDismiss(); onTranslateWholePdf() }
-                SheetActionRow(Icons.Default.DocumentScanner, "Recognize text (OCR)") { onDismiss(); onRunOcr() }
-                SheetActionRow(Icons.Default.SwapVert, if (isAutoScrolling) "Stop Auto-Scroll" else "Hands-Free Auto-Scroll") { onDismiss(); onToggleAutoScroll() }
-                SheetActionRow(Icons.Default.Layers, "Flatten PDF (Lock Annotations)") { onDismiss(); onFlattenPdf() }
+                // Navigation & View (matches screenshot)
+                SheetActionRow(Icons.Default.AutoStories, "View settings", hasChevron = true, tag = "menu_view_settings") { onDismiss(); onOpenViewSettings() }
+                SheetActionRow(Icons.Default.GridView, "Pages", hasChevron = true, tag = "menu_pages") { onDismiss(); onOpenPages() }
+                SheetActionRow(Icons.Default.Bookmarks, "Bookmarks", hasChevron = true, tag = "menu_bookmarks") { onDismiss(); onOpenBookmarks() }
+                SheetActionRow(Icons.Default.ChatBubbleOutline, "Comment List ($annotationsCount)", hasChevron = true, tag = "menu_comments") { onDismiss(); onOpenComments() }
+                SheetActionRow(Icons.Default.BookmarkAdd, "Add bookmark", tag = "menu_add_bookmark") { onDismiss(); onAddBookmark() }
+
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                SheetActionRow(Icons.Default.MenuBook, "Create a Study guide") { onDismiss(); onCreateStudyGuide() }
-                SheetActionRow(Icons.Default.Headphones, "Read aloud") { onDismiss(); onReadAloud() }
-                SheetActionRow(Icons.Default.AutoAwesome, "Ask AI Assistant") { onDismiss(); onAskAi() }
-                SheetActionRow(Icons.Default.Podcasts, "Generate podcast") { onDismiss(); onGeneratePodcast() }
+
+                // PDF Edit & Tools (matches screenshot)
+                SheetActionRow(Icons.Default.Edit, "Edit PDF", tag = "menu_edit_pdf") { onDismiss(); onOpenEditPdf() }
+                SheetActionRow(Icons.Default.FileDownload, "Export as...", tag = "menu_export_as") { onDismiss(); onOpenExportAs() }
+                SheetActionRow(Icons.Default.Compress, "Compress PDF", tag = "menu_compress_pdf") { onDismiss(); onCompressPdf() }
+                SheetActionRow(Icons.Default.MergeType, "Combine files", tag = "menu_combine_files") { onDismiss(); onCombineFiles() }
+                SheetActionRow(Icons.Default.Lock, "Set password", tag = "menu_set_password") { onDismiss(); onSetPassword() }
+                SheetActionRow(Icons.Default.Translate, "Translate whole PDF", tag = "menu_translate_pdf") { onDismiss(); onTranslateWholePdf() }
+                SheetActionRow(Icons.Default.DocumentScanner, "Recognize text (OCR)", tag = "menu_ocr") { onDismiss(); onRunOcr() }
+                SheetActionRow(Icons.Default.Fullscreen, "Full-Screen View", tag = "menu_fullscreen") { onDismiss(); onToggleFullScreen() }
+                SheetActionRow(Icons.Default.Abc, "Vocabulary Vault", hasChevron = true, tag = "menu_vocab") { onDismiss(); onOpenVocabulary() }
+                SheetActionRow(Icons.Default.OpenInNew, "Open another PDF window", tag = "menu_new_window") { onDismiss(); onOpenNewWindow() }
+                SheetActionRow(Icons.Default.SwapVert, if (isAutoScrolling) "Stop Auto-Scroll" else "Hands-Free Auto-Scroll", tag = "menu_autoscroll") { onDismiss(); onToggleAutoScroll() }
+                SheetActionRow(Icons.Default.Layers, "Flatten PDF", tag = "menu_flatten") { onDismiss(); onFlattenPdf() }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                // Default Viewer, AI & Cloud Save (matches screenshot)
+                SheetActionRow(Icons.Default.PictureAsPdf, "Set as default viewer", tag = "menu_default_viewer") { onDismiss(); onSetAsDefaultViewer() }
+                SheetActionRow(Icons.Default.MenuBook, "Create a Study guide", tag = "menu_study_guide") { onDismiss(); onCreateStudyGuide() }
+                SheetActionRow(Icons.Default.Headphones, "Read aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
+                SheetActionRow(Icons.Default.AutoAwesome, "Ask AI Assistant", tag = "menu_ask_ai") { onDismiss(); onAskAi() }
+                SheetActionRow(Icons.Default.Podcasts, "Generate podcast", tag = "menu_podcast") { onDismiss(); onGeneratePodcast() }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                SheetActionRow(Icons.Default.ContentCopy, "Save a copy", tag = "menu_save_copy") { onDismiss(); onSaveCopy() }
+                SheetActionRow(
+                    icon = if (isDriveBacked) Icons.Default.CloudDone else Icons.Default.CloudUpload,
+                    label = if (isDriveBacked) "Sync with Google Drive now" else "Save to Google Drive",
+                    iconTint = if (isDriveBacked) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
+                    tag = "menu_save_drive"
+                ) { onDismiss(); onSaveToGoogleDrive() }
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ReaderPagesGridSheet(
+    totalPages: Int,
+    currentPage: Int,
+    pageBitmaps: Map<Int, Bitmap>,
+    onRequestPageBitmap: (Int) -> Unit,
+    onSelectPage: (Int) -> Unit,
+    onOpenGoToPageDialog: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Pages ($totalPages)",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { onDismiss(); onOpenGoToPageDialog() },
+                    modifier = Modifier.testTag("pages_sheet_goto_btn")
+                ) {
+                    Text("Go to page")
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+            ) {
+                items((0 until totalPages.coerceAtLeast(1)).toList(), key = { it }) { pageIdx ->
+                    val bmp = pageBitmaps[pageIdx]
+                    LaunchedEffect(pageIdx) {
+                        if (bmp == null) onRequestPageBitmap(pageIdx)
+                    }
+                    val isCurrent = pageIdx == currentPage
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectPage(pageIdx); onDismiss() }
+                            .padding(2.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(0.72f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.White)
+                                .border(
+                                    width = if (isCurrent) 2.5.dp else 1.dp,
+                                    color = if (isCurrent) Color(0xFF4C8BF5) else MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Page ${pageIdx + 1}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Text(
+                                    "${pageIdx + 1}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color(0xFF6B7280)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "${pageIdx + 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isCurrent) Color(0xFF4C8BF5) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ReaderExportAsSheet(
+    docTitle: String,
+    onExportWord: () -> Unit,
+    onExportText: () -> Unit,
+    onExportHighlights: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Text("Export \"$docTitle\" as…", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(10.dp))
+            SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
+            SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
+            SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderCombineFilesDialog(
+    activeDoc: DocumentEntity,
+    allDocuments: List<DocumentEntity>,
+    onConfirmCombine: (List<Long>, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val candidates = remember(allDocuments, activeDoc.id) {
+        allDocuments.filter { it.id != activeDoc.id && it.format == "PDF" && !it.isPasswordLocked }
+    }
+    var selectedIds by remember { mutableStateOf(setOf<Long>()) }
+    var outputTitle by remember { mutableStateOf("${activeDoc.title}_Combined") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Combine with \"${activeDoc.title}\"", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = outputTitle,
+                    onValueChange = { outputTitle = it },
+                    label = { Text("Combined PDF name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (candidates.isEmpty()) {
+                    Text(
+                        "Add another PDF to your library to combine files.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
+                        items(candidates, key = { it.id }) { doc ->
+                            val checked = doc.id in selectedIds
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedIds = if (checked) selectedIds - doc.id else selectedIds + doc.id
+                                    }
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        selectedIds = if (checked) selectedIds - doc.id else selectedIds + doc.id
+                                    }
+                                )
+                                Text(
+                                    doc.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = selectedIds.isNotEmpty() && outputTitle.isNotBlank(),
+                onClick = {
+                    onConfirmCombine(listOf(activeDoc.id) + selectedIds.toList(), outputTitle.trim())
+                    onDismiss()
+                }
+            ) {
+                Text("Combine")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+internal fun ReaderSetPasswordDialog(
+    docTitle: String,
+    onConfirmPassword: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Set PDF password") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Encrypt \"$docTitle\" with AES-256 password protection.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = password.length >= 4,
+                onClick = {
+                    onConfirmPassword(password)
+                    onDismiss()
+                }
+            ) {
+                Text("Lock PDF")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -504,6 +834,8 @@ private fun SheetActionRow(
     icon: ImageVector,
     label: String,
     hasChevron: Boolean = false,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface,
+    tag: String = "",
     onClick: () -> Unit
 ) {
     Row(
@@ -512,9 +844,10 @@ private fun SheetActionRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
+            .let { if (tag.isNotBlank()) it.testTag(tag) else it }
             .padding(vertical = 12.dp, horizontal = 4.dp)
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(21.dp), tint = MaterialTheme.colorScheme.onSurface)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(21.dp), tint = iconTint)
         Spacer(Modifier.width(16.dp))
         Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         if (hasChevron) {

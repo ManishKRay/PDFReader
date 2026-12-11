@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,12 +10,17 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -57,6 +63,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.data.DocumentEntity
+import com.example.engine.GoogleDriveEngine
 import com.example.engine.SecurityBackupEngine
 import com.example.ui.AiAssistantBottomSheet
 import com.example.ui.AudiobookBottomSheet
@@ -69,12 +76,13 @@ import com.example.ui.VocabVaultScreen
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.FolioPdfTheme
 import com.example.viewmodel.FolioViewModel
+import com.example.viewmodel.LibraryFilter
 import com.example.viewmodel.MainDestination
 import java.io.File
 
 class MainActivity : FragmentActivity() {
 
-    private var pendingLaunchIntent: Intent? = null
+    private var pendingLaunchIntentState = mutableStateOf<Intent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,15 +90,19 @@ class MainActivity : FragmentActivity() {
         // STEP 1: Configure Firebase App Check with launch intent before any UI or Firebase calls
         configureAppCheck(this, intent)
 
-        pendingLaunchIntent = intent
+        pendingLaunchIntentState.value = intent
         enableEdgeToEdge()
 
         setContent {
             val vm: FolioViewModel = viewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
+            val incomingIntent by pendingLaunchIntentState
 
-            LaunchedEffect(Unit) {
-                handleIncomingIntent(pendingLaunchIntent, vm)
+            LaunchedEffect(incomingIntent) {
+                incomingIntent?.let {
+                    handleIncomingIntent(it, vm)
+                    pendingLaunchIntentState.value = null
+                }
             }
 
             FolioPdfTheme(themeMode = settings.themeMode) {
@@ -104,11 +116,17 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        pendingLaunchIntent = intent
+        setIntent(intent)
+        pendingLaunchIntentState.value = intent
     }
 
     private fun handleIncomingIntent(intent: Intent?, vm: FolioViewModel) {
         if (intent == null) return
+        val folderExtra = intent.getStringExtra("open_folder")
+        if (!folderExtra.isNullOrBlank()) {
+            vm.openFolderDirectly(folderExtra)
+            return
+        }
         if (intent.getStringExtra("open_tab") == "vault") {
             vm.navigateTo(MainDestination.VAULT)
             return
@@ -185,6 +203,8 @@ private fun FolioAppShell(
     val compareResult by viewModel.compareResult.collectAsStateWithLifecycle()
     val downloadedFontIds by viewModel.downloadedFontIds.collectAsStateWithLifecycle()
     val downloadingFontId by viewModel.downloadingFontId.collectAsStateWithLifecycle()
+    val driveState by viewModel.driveState.collectAsStateWithLifecycle()
+    val vocabOnlineLookup by viewModel.vocabOnlineLookup.collectAsStateWithLifecycle()
 
     var showAiSheet by remember { mutableStateOf(false) }
     var showAudiobookSheet by remember { mutableStateOf(false) }
@@ -192,6 +212,7 @@ private fun FolioAppShell(
     var cameraCaptureFile by remember { mutableStateOf<File?>(null) }
     var pendingImageTarget by remember { mutableStateOf<Triple<Int, Float, Float>>(Triple(-1, 0.5f, 0.45f)) }
     var pendingSigImageTarget by remember { mutableStateOf<Triple<Int, Float, Float>>(Triple(-1, 0.5f, 0.65f)) }
+    var voiceSearchQuery by remember { mutableStateOf("") }
 
     // Collect snackbar messages
     LaunchedEffect(Unit) {
@@ -200,8 +221,10 @@ private fun FolioAppShell(
         }
     }
 
-    // BackHandler: returns from Vocabulary straight back to open PDF page if opened from Reader, else Home
-    BackHandler(enabled = destination != MainDestination.LIBRARY || pendingScanBitmap != null) {
+    // BackHandler: cleanly steps back across Reader, Vocabulary, Drive subfolders, Folders, and tabs
+    val canHandleLibraryBack = destination == MainDestination.LIBRARY &&
+        (selectedFolder != null || (libraryFilter == LibraryFilter.DRIVE && driveState.breadcrumbs.size > 1))
+    BackHandler(enabled = destination != MainDestination.LIBRARY || pendingScanBitmap != null || canHandleLibraryBack) {
         if (pendingScanBitmap != null) {
             pendingScanBitmap = null
         } else {
@@ -214,6 +237,119 @@ private fun FolioAppShell(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) viewModel.importDocuments(uris)
+    }
+
+    // Zero-Permission Storage Access Framework folder tree picker
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        treeUri?.let { uri ->
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            viewModel.importFolderFromTreeUri(uri)
+        }
+    }
+
+    // Google Drive OAuth Authorization launcher (Play Services Identity)
+    val driveAuthLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            try {
+                val authResult = Identity.getAuthorizationClient(activity)
+                    .getAuthorizationResultFromIntent(result.data)
+                val token = authResult.accessToken
+                if (!token.isNullOrBlank()) {
+                    viewModel.onDriveAccessTokenAcquired(token)
+                } else {
+                    viewModel.onDriveAuthFailed("Could not obtain Google Drive access token.")
+                }
+            } catch (e: Exception) {
+                viewModel.onDriveAuthFailed("Google Drive sign-in failed: ${e.localizedMessage ?: "unknown"}")
+            }
+        } else {
+            viewModel.onDriveAuthFailed("Google Drive sign-in cancelled.")
+        }
+    }
+
+    val launchGoogleDriveAuth: () -> Unit = {
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
+            .build()
+        Identity.getAuthorizationClient(activity)
+            .authorize(request)
+            .addOnSuccessListener { authResult ->
+                if (authResult.hasResolution()) {
+                    val intentSender = authResult.pendingIntent?.intentSender
+                    if (intentSender != null) {
+                        driveAuthLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                    } else {
+                        viewModel.onDriveAuthFailed("Google Drive consent screen unavailable.")
+                    }
+                } else {
+                    val token = authResult.accessToken
+                    if (!token.isNullOrBlank()) {
+                        viewModel.onDriveAccessTokenAcquired(token)
+                    } else {
+                        viewModel.onDriveAuthFailed("No access token returned by Google Drive.")
+                    }
+                }
+            }
+            .addOnFailureListener { e ->
+                viewModel.onDriveAuthFailed("Google Sign-In failed: ${e.localizedMessage ?: "Check Google Play Services"}")
+            }
+    }
+
+    // Silently restore an already-authorized Google Drive token on launch so Drive PDFs
+    // automatically sync highlights across devices without interrupting the user.
+    LaunchedEffect(Unit) {
+        try {
+            val silentRequest = AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
+                .build()
+            Identity.getAuthorizationClient(activity)
+                .authorize(silentRequest)
+                .addOnSuccessListener { authResult ->
+                    val token = if (!authResult.hasResolution()) authResult.accessToken else null
+                    if (!token.isNullOrBlank()) {
+                        viewModel.onDriveAccessTokenAcquired(token, silent = true)
+                    }
+                }
+        } catch (_: Exception) {
+            // Silent check; user can still connect explicitly from Drive tab anytime
+        }
+    }
+
+    // Voice Search Launcher for In-PDF Search Bar
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrBlank()) {
+                voiceSearchQuery = spoken
+            }
+        }
+    }
+
+    val launchVoiceSearch: () -> Unit = {
+        val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Find in document")
+        }
+        try {
+            voiceSearchLauncher.launch(speechIntent)
+        } catch (_: Exception) {
+            viewModel.emitMessage("Voice search is not available on this device.")
+        }
     }
 
     // Zero-Permission Android Photo Picker for Images-to-PDF
@@ -303,31 +439,11 @@ private fun FolioAppShell(
     }
 
     val openDocumentGuarded: (DocumentEntity) -> Unit = { doc ->
-        if (doc.isBiometricLocked) {
-            SecurityBackupEngine.authenticateBiometric(
-                activity = activity,
-                title = "Unlock ${doc.title}",
-                subtitle = "Verify your identity to open this protected document",
-                onSuccess = { viewModel.openDocumentInReader(doc.id) },
-                onError = { err -> viewModel.emitMessage("Authentication cancelled: $err") }
-            )
-        } else {
-            viewModel.openDocumentInReader(doc.id)
-        }
+        viewModel.openDocumentInReader(doc.id)
     }
 
     val openDocumentInNewWindowGuarded: (DocumentEntity) -> Unit = { doc ->
-        if (doc.isBiometricLocked) {
-            SecurityBackupEngine.authenticateBiometric(
-                activity = activity,
-                title = "Unlock ${doc.title}",
-                subtitle = "Verify your identity to open this protected document",
-                onSuccess = { (activity as? MainActivity)?.launchDocumentInNewWindow(doc.id) },
-                onError = { err -> viewModel.emitMessage("Authentication cancelled: $err") }
-            )
-        } else {
-            (activity as? MainActivity)?.launchDocumentInNewWindow(doc.id)
-        }
+        (activity as? MainActivity)?.launchDocumentInNewWindow(doc.id)
     }
 
     // Label each OS multi-window task with the currently open PDF title so Android Recents / Split-Screen shows each PDF clearly
@@ -450,6 +566,7 @@ private fun FolioAppShell(
                             selectedFolder = selectedFolder,
                             multiSelectIds = multiSelectIds,
                             settings = settings,
+                            driveState = driveState,
                             onRequestThumbnail = viewModel::requestDocumentThumbnail,
                             onSearchChange = viewModel::setSearchQuery,
                             onFilterChange = viewModel::setLibraryFilter,
@@ -470,10 +587,25 @@ private fun FolioAppShell(
                                 }
                             },
                             onImportPicker = launchDocumentPicker,
-                            onOpenScanner = requestCameraWithPermission,
-                            onCreateBlankPdf = viewModel::createBlankPdf,
+                            onPickDeviceFolder = { folderTreeLauncher.launch(null) },
+                            onConnectGoogleDrive = launchGoogleDriveAuth,
+                            onDisconnectGoogleDrive = viewModel::disconnectGoogleDrive,
+                            onOpenDriveFolder = viewModel::openDriveFolder,
+                            onDriveBreadcrumbClick = viewModel::navigateDriveBreadcrumb,
+                            onRefreshDriveFolder = viewModel::refreshCurrentDriveFolder,
+                            onOpenDriveFile = viewModel::openDriveFile,
+                            onSyncDriveFolder = viewModel::syncGoogleDriveFolder,
+                            onTogglePinFolder = viewModel::togglePinFolder,
+                            onAddFolderHomeShortcut = viewModel::pinFolderToAndroidHomeScreen,
+                            onRemoveFolder = viewModel::removeFolder,
+                            onResyncDriveFolder = { folder ->
+                                viewModel.resyncLocalDriveFolder(folder, launchGoogleDriveAuth)
+                            },
+                            isSyncedDriveFolder = { folder ->
+                                viewModel.getSyncedDriveFolderId(folder) != null
+                            },
                             onToggleFavorite = viewModel::toggleDocumentFavorite,
-                            onToggleBiometric = viewModel::toggleDocumentBiometricLock,
+                            onRemoveFromRecent = viewModel::removeDocumentFromRecent,
                             onLockPassword = viewModel::lockDocumentWithPassword,
                             onUnlockPassword = viewModel::unlockDocumentWithPassword,
                             onPinToHome = viewModel::pinDocumentToHomeScreen,
@@ -491,6 +623,9 @@ private fun FolioAppShell(
                             audioState = audioState,
                             wordLookup = wordLookup,
                             savedScrollOffset = readerState.activeDocId?.let { savedScrollOffsets[it] },
+                            voiceSearchQuery = voiceSearchQuery,
+                            onConsumeVoiceSearch = { voiceSearchQuery = "" },
+                            onLaunchVoiceSearch = launchVoiceSearch,
                             onGoToPage = viewModel::goToPage,
                             onVisiblePageChanged = viewModel::onVisiblePageChanged,
                             onSaveScrollPosition = viewModel::saveReaderScrollPosition,
@@ -535,7 +670,11 @@ private fun FolioAppShell(
                             },
                             onToggleFavoriteActive = viewModel::toggleDocumentFavorite,
                             onOpenToolSection = viewModel::openToolSection,
-                            onCloseToolSection = viewModel::closeToolSection,
+                            onCloseToolSection = viewModel::requestCloseToolSection,
+                            onSaveEditsToPdf = { viewModel.confirmSaveEditsToPdf(closeAfter = false) },
+                            onConfirmSaveEditsAndClose = { viewModel.confirmSaveEditsToPdf(closeAfter = true) },
+                            onDismissSaveEditPrompt = viewModel::dismissSaveEditPrompt,
+                            onDiscardUnsavedEdits = viewModel::discardUnsavedEditsAndClose,
                             onSelectEditorTool = viewModel::setEditorTool,
                             onSelectEditorColor = viewModel::setEditorColor,
                             onSelectStrokeWidth = viewModel::setStrokeWidth,
@@ -572,6 +711,12 @@ private fun FolioAppShell(
                             onDeleteBookmark = viewModel::deleteBookmark,
                             onFlattenPdf = viewModel::flattenActivePdf,
                             onExportHighlights = viewModel::exportActiveHighlights,
+                            onExportAs = viewModel::convertAndSharePdf,
+                            onCompressActivePdf = { doc -> viewModel.compressDocument(doc, 72) },
+                            onCombineFiles = viewModel::mergeDocuments,
+                            onSetPasswordActivePdf = viewModel::lockDocumentWithPassword,
+                            onSaveCopy = viewModel::saveCopyOfActiveDocument,
+                            onSaveToGoogleDrive = { viewModel.saveActiveDocumentToGoogleDrive(launchGoogleDriveAuth) },
                             onPrintActive = viewModel::printDocument,
                             onPdfPageTap = viewModel::onPdfPageTap,
                             onToggleTapVocab = viewModel::toggleTapVocabEnabled,
@@ -591,19 +736,19 @@ private fun FolioAppShell(
                             VocabVaultScreen(
                                 words = vocabWords,
                                 language = settings.language,
+                                onlineLookup = vocabOnlineLookup,
                                 resumePdfLabel = resumeLabel,
                                 onResumePdf = if (resumeLabel != null) {
                                     { viewModel.navigateBackFromDestination() }
                                 } else null,
+                                onLookupOnline = viewModel::lookupWordOnlineForVocab,
+                                onClearOnlineLookup = viewModel::clearVocabOnlineLookup,
+                                onRefreshWordOnline = viewModel::refreshVocabWordOnline,
                                 onSpeakWord = { viewModel.audiobookController.speakSingleWord(it) },
                                 onSaveWord = viewModel::saveWordToVault,
                                 onReviewSpacedRep = viewModel::reviewVocabSpacedRepetition,
                                 onDeleteWord = viewModel::deleteVocabWord,
-                                onExport = viewModel::exportVocabulary,
-                                onStartVoiceRevision = {
-                                    viewModel.startVoiceVocabRevision()
-                                    showAudiobookSheet = true
-                                }
+                                onExport = viewModel::exportVocabulary
                             )
                         }
 
@@ -625,7 +770,6 @@ private fun FolioAppShell(
                             onPickImagesToPdf = {
                                 imagesToPdfLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
-                            onCreateBlankPdf = viewModel::createBlankPdf,
                             onMergePdfs = viewModel::mergeDocuments,
                             onOrganizeOrSplit = viewModel::organizeOrSplitDocument,
                             onCompressPdf = viewModel::compressDocument,
@@ -668,11 +812,7 @@ private fun FolioAppShell(
                             onSetPdfColorFilter = viewModel::setPdfColorFilter,
                             onSetNightWarmth = viewModel::setNightWarmth,
                             onSetReflowFontSize = viewModel::setReflowFontSize,
-                            onSetAutoScrollSpeed = viewModel::setAutoScrollSpeed,
-                            onSetAutoCrop = viewModel::setAutoCrop,
-                            onSetContrastBoost = viewModel::setContrastBoost,
-                            onSetBiometricGlobal = viewModel::setBiometricGlobal,
-                            onCreateZipBackup = viewModel::createAndShareZipBackup
+                            onSetAutoScrollSpeed = viewModel::setAutoScrollSpeed
                         )
                     }
                 }
@@ -718,7 +858,6 @@ private fun FolioAppShell(
             onOpenAiAssistant = { showAiSheet = true },
             onDismiss = { showAudiobookSheet = false },
             onStartPageRead = viewModel::startAudiobookForActivePage,
-            onStartVocabRevision = viewModel::startVoiceVocabRevision,
             onTogglePlayPause = { viewModel.audiobookController.togglePlayPause() },
             onPrevSentence = { viewModel.audiobookController.prevSentence() },
             onNextSentence = { viewModel.audiobookController.nextSentence() },

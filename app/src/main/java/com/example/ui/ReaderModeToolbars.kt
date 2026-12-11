@@ -102,13 +102,13 @@ val ModeSwatchPaletteRgb: List<Int> = listOf(
 
 private val LineThicknessPresets: List<Float> = listOf(2f, 3.5f, 5.5f, 8f, 11f, 14.5f, 18.5f)
 
-private fun combineAlphaRgb(alpha: Float, rgb24: Int): Long {
+internal fun combineAlphaRgb(alpha: Float, rgb24: Int): Long {
     val a = (alpha.coerceIn(0.15f, 1f) * 255f).roundToInt().coerceIn(38, 255)
     return ((a.toLong() and 0xFFL) shl 24) or (rgb24.toLong() and 0x00FFFFFFL)
 }
 
-private fun extractAlpha(argb: Long): Float = (((argb ushr 24) and 0xFFL).toFloat() / 255f).coerceIn(0.15f, 1f)
-private fun extractRgb24(argb: Long): Int = (argb and 0x00FFFFFFL).toInt()
+internal fun extractAlpha(argb: Long): Float = (((argb ushr 24) and 0xFFL).toFloat() / 255f).coerceIn(0.15f, 1f)
+internal fun extractRgb24(argb: Long): Int = (argb and 0x00FFFFFFL).toInt()
 
 @Composable
 fun ReaderModeTopBar(
@@ -162,6 +162,22 @@ fun ReaderModeTopBar(
 
             Spacer(Modifier.weight(1f))
 
+            if (section == ReaderToolSection.HIGHLIGHT) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.padding(end = 6.dp)
+                ) {
+                    Text(
+                        text = "Auto-saved",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             IconButton(
                 enabled = canUndo,
                 onClick = onUndo,
@@ -175,16 +191,18 @@ fun ReaderModeTopBar(
                 )
             }
 
-            IconButton(
-                onClick = onSavePdf,
-                modifier = Modifier.size(42.dp).testTag("editor_save_pdf_button")
-            ) {
-                Icon(
-                    Icons.Default.Save,
-                    contentDescription = "Save PDF",
-                    tint = Color(0xFF10B981),
-                    modifier = Modifier.size(21.dp)
-                )
+            if (section != ReaderToolSection.HIGHLIGHT) {
+                IconButton(
+                    onClick = onSavePdf,
+                    modifier = Modifier.size(42.dp).testTag("editor_save_pdf_button")
+                ) {
+                    Icon(
+                        Icons.Default.Save,
+                        contentDescription = "Save PDF",
+                        tint = Color(0xFF10B981),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
             }
         }
     }
@@ -1006,7 +1024,7 @@ fun EditPdfModeBottomBar(
 }
 
 @Composable
-private fun ColorAndOpacityPanel(
+internal fun ColorAndOpacityPanel(
     title: String,
     activeColorArgb: Long,
     showOpacity: Boolean = true,
@@ -1138,7 +1156,7 @@ private fun ColorAndOpacityPanel(
 }
 
 @Composable
-private fun LineThicknessPanel(
+internal fun LineThicknessPanel(
     activeStrokeWidth: Float,
     activeColor: Color,
     onSelectStrokeWidth: (Float) -> Unit,
@@ -1208,7 +1226,7 @@ private fun LineThicknessPanel(
 }
 
 @Composable
-private fun DashedActionCard(
+internal fun DashedActionCard(
     label: String,
     testTag: String,
     onClick: () -> Unit
@@ -1245,7 +1263,7 @@ private fun DashedActionCard(
 }
 
 @Composable
-private fun ModeIconButton(
+internal fun ModeIconButton(
     icon: ImageVector,
     contentDescription: String,
     selected: Boolean,
@@ -1273,7 +1291,7 @@ private fun ModeIconButton(
 }
 
 @Composable
-private fun ColorCircleToggleButton(
+internal fun ColorCircleToggleButton(
     colorArgb: Long,
     expanded: Boolean,
     testTag: String,

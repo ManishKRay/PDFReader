@@ -71,6 +71,8 @@ data class DocumentEntity(
     val isBiometricLocked: Boolean = false,
     val extractedTextCache: String = "",
     val tocJson: String = "[]",
+    val driveFileId: String = "",
+    val driveModifiedTime: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = System.currentTimeMillis()
 )

@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Database(
@@ -15,7 +17,7 @@ import kotlinx.coroutines.flow.Flow
         VocabWordEntity::class,
         ChatMessageEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -30,13 +32,21 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN driveFileId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE documents ADD COLUMN driveModifiedTime TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "foliopdf_offline.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true)
+                ).addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -52,10 +62,16 @@ class FolioRepository(private val db: AppDatabase) {
         if (query.isBlank()) allDocuments else db.documentDao().searchFullText(query.trim())
 
     suspend fun getDocumentById(id: Long): DocumentEntity? = db.documentDao().getById(id)
+    suspend fun findByDriveFileId(driveFileId: String): DocumentEntity? = db.documentDao().findByDriveFileId(driveFileId)
     suspend fun getAllDocumentsSnapshot(): List<DocumentEntity> = db.documentDao().getAllSnapshot()
     suspend fun insertDocument(doc: DocumentEntity): Long = db.documentDao().insert(doc)
     suspend fun updateDocument(doc: DocumentEntity) = db.documentDao().update(doc)
+    suspend fun updateDriveSyncMeta(docId: Long, driveFileId: String, modifiedTime: String, fileSizeBytes: Long) =
+        db.documentDao().updateDriveSyncMeta(docId, driveFileId, modifiedTime, fileSizeBytes)
+    suspend fun updateDrivePulledDocument(docId: Long, driveFileId: String, modifiedTime: String, fileSizeBytes: Long, pageCount: Int) =
+        db.documentDao().updateDrivePulledDocument(docId, driveFileId, modifiedTime, fileSizeBytes, pageCount)
     suspend fun updateProgress(docId: Long, page: Int) = db.documentDao().updateProgress(docId, page)
+    suspend fun removeFromRecent(docId: Long) = db.documentDao().clearFromRecent(docId)
     suspend fun setFavorite(docId: Long, fav: Boolean) = db.documentDao().setFavorite(docId, fav)
     suspend fun setBiometricLocked(docId: Long, locked: Boolean) = db.documentDao().setBiometricLocked(docId, locked)
     suspend fun setPasswordLockState(docId: Long, locked: Boolean, filePath: String) =
@@ -73,6 +89,7 @@ class FolioRepository(private val db: AppDatabase) {
     suspend fun insertAnnotation(annotation: AnnotationEntity): Long = db.annotationDao().insert(annotation)
     suspend fun updateAnnotation(annotation: AnnotationEntity) = db.annotationDao().update(annotation)
     suspend fun deleteAnnotationById(id: Long) = db.annotationDao().deleteById(id)
+    suspend fun clearAnnotationsForDocument(docId: Long) = db.annotationDao().deleteForDocument(docId)
     suspend fun clearPageAnnotationsOfType(docId: Long, pageIndex: Int, type: String) =
         db.annotationDao().deleteByPageAndType(docId, pageIndex, type)
 

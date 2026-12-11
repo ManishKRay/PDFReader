@@ -160,16 +160,159 @@ object PdfCoreEngine {
         if (primary.isNotEmpty() || !includeAllTokens) {
             return@withContext primary
         }
-        // Non-OCR / low-contrast scanned PDFs: boost contrast and retry OCR automatically!
+        // Pass 2: Non-OCR / low-contrast scanned PDFs — boost contrast and retry ML Kit OCR!
         val boosted = try {
             boostScanContrast(bitmap)
         } catch (_: Exception) {
             null
-        } ?: return@withContext emptyList()
+        }
+        val secondPass = if (boosted != null) {
+            try {
+                runWordBoxOcrPass(boosted, includeAllTokens = true)
+            } finally {
+                boosted.recycle()
+            }
+        } else emptyList()
+        if (secondPass.isNotEmpty()) {
+            return@withContext secondPass
+        }
+        // Pass 3: Optical dark-ink text-line & word detector for non-Latin/scanned image PDFs (ignores blank space & large photos)
+        detectInkWordBoxesFallback(bitmap)
+    }
+
+    private fun detectInkWordBoxesFallback(bitmap: Bitmap): List<WordBoundingBox> {
+        val srcW = bitmap.width
+        val srcH = bitmap.height
+        if (srcW < 32 || srcH < 32) return emptyList()
+        val scale = min(1f, 640f / srcW.toFloat())
+        val w = max(32, (srcW * scale).toInt())
+        val h = max(32, (srcH * scale).toInt())
+        val work = if (scale < 0.99f) Bitmap.createScaledBitmap(bitmap, w, h, true) else bitmap
         try {
-            runWordBoxOcrPass(boosted, includeAllTokens = true)
+            val pixels = IntArray(w * h)
+            work.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            // Estimate paper background luminance from sampled grid
+            val sampleLumas = ArrayList<Int>(400)
+            val syStep = max(1, h / 20)
+            val sxStep = max(1, w / 20)
+            var sy = 0
+            while (sy < h) {
+                var sx = 0
+                while (sx < w) {
+                    val c = pixels[sy * w + sx]
+                    val luma = (Color.red(c) * 30 + Color.green(c) * 59 + Color.blue(c) * 11) / 100
+                    sampleLumas.add(luma)
+                    sx += sxStep
+                }
+                sy += syStep
+            }
+            sampleLumas.sort()
+            val paperLuma = if (sampleLumas.isNotEmpty()) sampleLumas[(sampleLumas.size * 0.8f).toInt().coerceIn(0, sampleLumas.lastIndex)] else 245
+            val inkThreshold = min(190, (paperLuma - 38).coerceAtLeast(60))
+
+            // Horizontal projection: count dark ink pixels per row
+            val rowInk = IntArray(h)
+            for (y in 0 until h) {
+                val base = y * w
+                var count = 0
+                for (x in 0 until w) {
+                    val c = pixels[base + x]
+                    val luma = (Color.red(c) * 30 + Color.green(c) * 59 + Color.blue(c) * 11) / 100
+                    if (luma < inkThreshold) count++
+                }
+                rowInk[y] = count
+            }
+
+            val minRowInk = max(3, (w * 0.008f).toInt())
+            val maxRowInk = (w * 0.85f).toInt()
+            val lineBands = mutableListOf<IntRange>()
+            var inBand = false
+            var bandStart = 0
+            for (y in 0 until h) {
+                val hasInk = rowInk[y] in minRowInk..maxRowInk
+                if (hasInk && !inBand) {
+                    inBand = true
+                    bandStart = y
+                } else if (!hasInk && inBand) {
+                    inBand = false
+                    val bandH = y - bandStart
+                    if (bandH in max(5, (h * 0.007f).toInt())..(h * 0.075f).toInt()) {
+                        lineBands.add(bandStart until y)
+                    }
+                }
+            }
+            if (inBand) {
+                val bandH = h - bandStart
+                if (bandH in max(5, (h * 0.007f).toInt())..(h * 0.075f).toInt()) {
+                    lineBands.add(bandStart until h)
+                }
+            }
+
+            val result = mutableListOf<WordBoundingBox>()
+            for (band in lineBands) {
+                val bandH = (band.last - band.first + 1).coerceAtLeast(1)
+                val colInk = IntArray(w)
+                for (y in band) {
+                    val base = y * w
+                    for (x in 0 until w) {
+                        val c = pixels[base + x]
+                        val luma = (Color.red(c) * 30 + Color.green(c) * 59 + Color.blue(c) * 11) / 100
+                        if (luma < inkThreshold) colInk[x]++
+                    }
+                }
+                val maxCharGap = max(2, (bandH * 0.44f).toInt())
+                var x = 0
+                while (x < w) {
+                    while (x < w && colInk[x] == 0) x++
+                    if (x >= w) break
+                    val wordStart = x
+                    var wordEnd = x
+                    var gap = 0
+                    while (x < w) {
+                        if (colInk[x] > 0) {
+                            wordEnd = x
+                            gap = 0
+                        } else {
+                            gap++
+                            if (gap > maxCharGap) break
+                        }
+                        x++
+                    }
+                    val wordW = wordEnd - wordStart + 1
+                    if (wordW >= max(4, (bandH * 0.35f).toInt()) && wordW <= (w * 0.88f).toInt()) {
+                        // Tighten vertical bounds for this specific word
+                        var topY = band.last
+                        var botY = band.first
+                        for (yy in band) {
+                            val base = yy * w
+                            for (xx in wordStart..wordEnd) {
+                                val c = pixels[base + xx]
+                                val luma = (Color.red(c) * 30 + Color.green(c) * 59 + Color.blue(c) * 11) / 100
+                                if (luma < inkThreshold) {
+                                    if (yy < topY) topY = yy
+                                    if (yy > botY) botY = yy
+                                    break
+                                }
+                            }
+                        }
+                        if (botY > topY + 2) {
+                            result.add(
+                                WordBoundingBox(
+                                    word = "",
+                                    leftNorm = (wordStart.toFloat() / w).coerceIn(0f, 1f),
+                                    topNorm = (topY.toFloat() / h).coerceIn(0f, 1f),
+                                    rightNorm = ((wordEnd + 1).toFloat() / w).coerceIn(0f, 1f),
+                                    bottomNorm = ((botY + 1).toFloat() / h).coerceIn(0f, 1f)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return result
         } finally {
-            boosted.recycle()
+            if (work !== bitmap) work.recycle()
         }
     }
 
@@ -222,8 +365,8 @@ object PdfCoreEngine {
     }
 
     /**
-     * Snaps a user's tap or drag gesture to exact OCR word & multi-line text runs
-     * so Highlight, Underline, and Strikethrough hug text cleanly on BOTH digital and non-OCR scanned PDFs.
+     * Strictly text-only snapping for Highlight, Underline, and Strikethrough:
+     * NEVER highlights or strikes blank whitespace/margins — only detected text words & reading lines!
      */
     fun resolveTextMarkupLineRects(
         words: List<WordBoundingBox>,
@@ -233,9 +376,7 @@ object PdfCoreEngine {
         endY: Float,
         isSingleTap: Boolean
     ): List<WordBoundingBox> {
-        if (words.isEmpty()) {
-            return listOf(fallbackSingleLineRect(startX, startY, endX, endY, isSingleTap))
-        }
+        if (words.isEmpty()) return emptyList()
 
         // 1. Group words into horizontal visual reading lines
         val sortedByY = words.sortedWith(compareBy({ (it.topNorm + it.bottomNorm) * 0.5f }, { it.leftNorm }))
@@ -247,7 +388,7 @@ object PdfCoreEngine {
                 val ref = line.first()
                 val refCy = (ref.topNorm + ref.bottomNorm) * 0.5f
                 val refH = (ref.bottomNorm - ref.topNorm).coerceAtLeast(0.008f)
-                kotlin.math.abs(cy - refCy) <= max(h, refH) * 0.65f
+                kotlin.math.abs(cy - refCy) <= max(h, refH) * 0.62f
             }
             if (matchingLine != null) {
                 matchingLine.add(wb)
@@ -258,148 +399,202 @@ object PdfCoreEngine {
         lines.forEach { it.sortBy { w -> w.leftNorm } }
         lines.sortBy { line -> line.minOf { it.topNorm } }
 
-        // Flatten in reading order while keeping line index
-        val ordered = mutableListOf<Pair<Int, WordBoundingBox>>()
-        lines.forEachIndexed { lineIdx, lineWords ->
-            lineWords.forEach { ordered.add(lineIdx to it) }
-        }
-
-        // Helper: find closest word index to a normalized point
-        fun findNearestWord(px: Float, py: Float): Pair<Int, Float>? {
-            var bestIdx = -1
-            var bestScore = Float.MAX_VALUE
-            ordered.forEachIndexed { idx, (_, wb) ->
-                val dx = when {
-                    px < wb.leftNorm -> wb.leftNorm - px
-                    px > wb.rightNorm -> px - wb.rightNorm
-                    else -> 0f
-                }
-                val dy = when {
-                    py < wb.topNorm -> wb.topNorm - py
-                    py > wb.bottomNorm -> py - wb.bottomNorm
-                    else -> 0f
-                }
-                // Weight vertical distance higher so we stay on the exact line the user touched
-                val score = kotlin.math.hypot(dx.toDouble(), (dy * 2.4f).toDouble()).toFloat()
-                if (score < bestScore) {
-                    bestScore = score
-                    bestIdx = idx
-                }
-            }
-            return if (bestIdx >= 0) bestIdx to bestScore else null
-        }
-
+        // Single tap: strictly hit a real word box (tiny finger pad only — tapping blank space returns empty!)
         if (isSingleTap) {
-            val nearest = findNearestWord(startX, startY)
-            if (nearest != null && nearest.second <= 0.055f) {
-                val wb = ordered[nearest.first].second
-                return listOf(padMarkupBox(wb))
+            val hitPadX = 0.009f
+            val hitPadY = 0.007f
+            val directHits = words.filter { wb ->
+                startX in (wb.leftNorm - hitPadX)..(wb.rightNorm + hitPadX) &&
+                    startY in (wb.topNorm - hitPadY)..(wb.bottomNorm + hitPadY)
             }
-            return listOf(fallbackSingleLineRect(startX, startY, endX, endY, isSingleTap = true))
+            val best = directHits.minByOrNull { wb ->
+                val cx = (wb.leftNorm + wb.rightNorm) * 0.5f
+                val cy = (wb.topNorm + wb.bottomNorm) * 0.5f
+                kotlin.math.hypot((startX - cx).toDouble(), (startY - cy).toDouble())
+            } ?: return emptyList()
+            return listOf(padMarkupBox(best))
         }
 
+        // Drag: strictly select only words on lines whose vertical band overlaps the drag
         val minX = min(startX, endX)
         val maxX = max(startX, endX)
         val minY = min(startY, endY)
         val maxY = max(startY, endY)
-        val isHorizontalSingleLineDrag = kotlin.math.abs(endY - startY) < 0.024f
+
+        val lineVertPad = 0.005f
+        val overlappedIndices = lines.indices.filter { idx ->
+            val line = lines[idx]
+            val lineTop = line.minOf { it.topNorm } - lineVertPad
+            val lineBottom = line.maxOf { it.bottomNorm } + lineVertPad
+            lineBottom >= minY && lineTop <= maxY
+        }
+        if (overlappedIndices.isEmpty()) return emptyList()
 
         val selectedByLine = LinkedHashMap<Int, MutableList<WordBoundingBox>>()
 
-        if (isHorizontalSingleLineDrag) {
-            // Pick the single line closest vertically to the drag midline and select every word intersecting [minX..maxX]
-            val midY = (startY + endY) * 0.5f
-            val bestLineIdx = lines.indices.minByOrNull { idx ->
-                val line = lines[idx]
-                val lineCy = line.map { (it.topNorm + it.bottomNorm) * 0.5f }.average().toFloat()
-                kotlin.math.abs(lineCy - midY)
+        if (overlappedIndices.size == 1) {
+            // Single-line horizontal drag: strictly words overlapping [minX..maxX] on that line
+            val lineIdx = overlappedIndices.first()
+            val hits = lines[lineIdx].filter { wb ->
+                wb.rightNorm >= minX - 0.004f && wb.leftNorm <= maxX + 0.004f
             }
-            if (bestLineIdx != null) {
-                val line = lines[bestLineIdx]
-                val lineTop = line.minOf { it.topNorm }
-                val lineBottom = line.maxOf { it.bottomNorm }
-                val lineDistY = when {
-                    midY < lineTop -> lineTop - midY
-                    midY > lineBottom -> midY - lineBottom
-                    else -> 0f
-                }
-                if (lineDistY <= 0.045f) {
-                    val hits = line.filter { wb ->
-                        wb.rightNorm >= minX - 0.008f && wb.leftNorm <= maxX + 0.008f
-                    }
-                    if (hits.isNotEmpty()) {
-                        selectedByLine[bestLineIdx] = hits.toMutableList()
-                    }
-                }
+            if (hits.isNotEmpty()) {
+                selectedByLine[lineIdx] = hits.toMutableList()
             }
         } else {
-            // Multi-line reading-order selection from start word to end word
-            val startHit = findNearestWord(startX, startY)
-            val endHit = findNearestWord(endX, endY)
-            if (startHit != null && endHit != null && min(startHit.second, endHit.second) <= 0.085f) {
-                val a = min(startHit.first, endHit.first)
-                val b = max(startHit.first, endHit.first)
-                for (i in a..b) {
-                    val (lineIdx, wb) = ordered[i]
-                    selectedByLine.getOrPut(lineIdx) { mutableListOf() }.add(wb)
+            // Multi-line reading-order selection: first line from anchorStartX -> end, middle lines full, last line start -> anchorEndX
+            val topX = if (startY <= endY) startX else endX
+            val botX = if (startY <= endY) endX else startX
+            val firstIdx = overlappedIndices.first()
+            val lastIdx = overlappedIndices.last()
+
+            // Respect two-column PDFs: if both drag endpoints stay strictly on one side of a wide column gutter, keep middle lines in that column
+            val allOnLeftHalf = max(topX, botX) < 0.48f && lines.any { line ->
+                line.any { it.rightNorm < 0.47f } && line.any { it.leftNorm > 0.53f }
+            }
+            val allOnRightHalf = min(topX, botX) > 0.52f && lines.any { line ->
+                line.any { it.rightNorm < 0.47f } && line.any { it.leftNorm > 0.53f }
+            }
+            fun inColumn(wb: WordBoundingBox): Boolean = when {
+                allOnLeftHalf -> wb.rightNorm <= 0.50f
+                allOnRightHalf -> wb.leftNorm >= 0.50f
+                else -> true
+            }
+
+            for (idx in firstIdx..lastIdx) {
+                val line = lines[idx].filter(::inColumn)
+                if (line.isEmpty()) continue
+                val picked = when (idx) {
+                    firstIdx -> line.filter { it.rightNorm >= topX - 0.004f }
+                    lastIdx -> line.filter { it.leftNorm <= botX + 0.004f }
+                    else -> line
+                }
+                if (picked.isNotEmpty()) {
+                    selectedByLine[idx] = picked.toMutableList()
                 }
             }
         }
 
-        // Secondary overlap check if reading-order anchors missed
-        if (selectedByLine.isEmpty()) {
-            ordered.forEach { (lineIdx, wb) ->
-                val overlapsX = wb.rightNorm >= minX && wb.leftNorm <= maxX
-                val overlapsY = wb.bottomNorm >= minY && wb.topNorm <= maxY
-                if (overlapsX && overlapsY) {
-                    selectedByLine.getOrPut(lineIdx) { mutableListOf() }.add(wb)
+        if (selectedByLine.isEmpty()) return emptyList()
+
+        // Split wide horizontal gaps (> 7% of page width, e.g. table/column gaps) so empty gaps between columns aren't highlighted
+        val result = mutableListOf<WordBoundingBox>()
+        selectedByLine.entries.sortedBy { it.key }.forEach { (_, lineWords) ->
+            val sorted = lineWords.sortedBy { it.leftNorm }
+            val segments = mutableListOf<MutableList<WordBoundingBox>>()
+            for (wb in sorted) {
+                val cur = segments.lastOrNull()
+                if (cur == null || wb.leftNorm - cur.last().rightNorm > 0.075f) {
+                    segments.add(mutableListOf(wb))
+                } else {
+                    cur.add(wb)
                 }
             }
+            segments.forEach { seg ->
+                val merged = WordBoundingBox(
+                    word = seg.joinToString(" ") { it.word }.trim(),
+                    leftNorm = seg.minOf { it.leftNorm },
+                    topNorm = seg.minOf { it.topNorm },
+                    rightNorm = seg.maxOf { it.rightNorm },
+                    bottomNorm = seg.maxOf { it.bottomNorm }
+                )
+                result.add(padMarkupBox(merged))
+            }
         }
-
-        if (selectedByLine.isEmpty()) {
-            return listOf(fallbackSingleLineRect(startX, startY, endX, endY, isSingleTap = false))
-        }
-
-        return selectedByLine.entries.sortedBy { it.key }.map { (_, lineWords) ->
-            val merged = WordBoundingBox(
-                word = lineWords.joinToString(" ") { it.word },
-                leftNorm = lineWords.minOf { it.leftNorm },
-                topNorm = lineWords.minOf { it.topNorm },
-                rightNorm = lineWords.maxOf { it.rightNorm },
-                bottomNorm = lineWords.maxOf { it.bottomNorm }
-            )
-            padMarkupBox(merged)
-        }
+        return result
     }
 
     private fun padMarkupBox(wb: WordBoundingBox): WordBoundingBox = WordBoundingBox(
         word = wb.word,
-        leftNorm = (wb.leftNorm - 0.003f).coerceIn(0f, 0.99f),
-        topNorm = (wb.topNorm - 0.0015f).coerceIn(0f, 0.99f),
-        rightNorm = (wb.rightNorm + 0.003f).coerceIn(0.01f, 1f),
-        bottomNorm = (wb.bottomNorm + 0.0015f).coerceIn(0.01f, 1f)
+        leftNorm = (wb.leftNorm - 0.002f).coerceIn(0f, 0.99f),
+        topNorm = (wb.topNorm - 0.001f).coerceIn(0f, 0.99f),
+        rightNorm = (wb.rightNorm + 0.002f).coerceIn(0.01f, 1f),
+        bottomNorm = (wb.bottomNorm + 0.001f).coerceIn(0.01f, 1f)
     )
 
-    private fun fallbackSingleLineRect(
-        startX: Float,
-        startY: Float,
-        endX: Float,
-        endY: Float,
-        isSingleTap: Boolean
-    ): WordBoundingBox {
-        val lineH = 0.020f
-        if (isSingleTap) {
-            val w = 0.20f
-            val l = (startX - w / 2f).coerceIn(0.02f, 1f - w)
-            val t = (startY - lineH / 2f).coerceIn(0.01f, 1f - lineH)
-            return WordBoundingBox("", l, t, l + w, t + lineH)
+    fun getOriginalsDir(context: Context): File =
+        File(context.filesDir, "originals").apply { mkdirs() }
+
+    fun getOriginalBackupFile(context: Context, docId: Long): File =
+        File(getOriginalsDir(context), "doc_${docId}_orig.pdf")
+
+    /**
+     * Returns the untouched original PDF backup if annotations have been saved into doc.filePath,
+     * preventing double-drawing and raster quality loss inside the interactive reader.
+     */
+    fun getCleanSourcePdfFile(context: Context, doc: DocumentEntity): File {
+        val backup = getOriginalBackupFile(context, doc.id)
+        return if (backup.exists() && backup.length() > 0L) backup else File(doc.filePath)
+    }
+
+    /**
+     * Permanently saves/burns all current annotations directly into the PDF file (`doc.filePath`)
+     * using the clean untouched original as source so highlights, underlines, strikethroughs, and
+     * saved edits are immediately embedded in the real PDF file while preserving crispness.
+     */
+    suspend fun saveAnnotationsIntoPdfFile(
+        context: Context,
+        doc: DocumentEntity,
+        annotations: List<AnnotationEntity>
+    ): Long? = withContext(Dispatchers.IO) {
+        val destFile = File(doc.filePath)
+        if (!destFile.exists()) return@withContext null
+
+        val backupFile = getOriginalBackupFile(context, doc.id)
+        if (!backupFile.exists() || backupFile.length() == 0L) {
+            try {
+                destFile.copyTo(backupFile, overwrite = true)
+            } catch (_: Exception) {
+                return@withContext null
+            }
         }
-        val l = min(startX, endX).coerceIn(0.01f, 0.94f)
-        val r = max(startX, endX).coerceIn(l + 0.04f, 0.99f)
-        val cy = (startY + endY) * 0.5f
-        val t = (cy - lineH / 2f).coerceIn(0.01f, 1f - lineH)
-        return WordBoundingBox("", l, t, r, t + lineH)
+
+        // If all annotations were removed, simply restore the untouched original PDF directly!
+        if (annotations.isEmpty()) {
+            try {
+                backupFile.copyTo(destFile, overwrite = true)
+                return@withContext destFile.length()
+            } catch (_: Exception) {
+                return@withContext null
+            }
+        }
+
+        val pageCount = getPdfPageCount(backupFile)
+        if (pageCount <= 0) return@withContext null
+
+        val tmpFile = File(destFile.parentFile ?: context.cacheDir, "${destFile.name}.saving.tmp")
+        val outDoc = PdfDocument()
+        val byPage = annotations.groupBy { it.pageIndex }
+        try {
+            for (i in 0 until pageCount) {
+                val bmp = renderPdfPage(backupFile, i, targetWidthPx = 1120) ?: continue
+                val pageW = 595
+                val pageH = max(400, (595f * bmp.height / max(1, bmp.width)).toInt())
+                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, i + 1).create()
+                val page = outDoc.startPage(pageInfo)
+                val canvas = page.canvas
+                canvas.drawBitmap(bmp, null, RectF(0f, 0f, pageW.toFloat(), pageH.toFloat()), null)
+
+                byPage[i].orEmpty().forEach { ann ->
+                    drawAnnotationOnCanvas(context, canvas, ann, pageW.toFloat(), pageH.toFloat())
+                }
+
+                outDoc.finishPage(page)
+                bmp.recycle()
+            }
+            FileOutputStream(tmpFile).use { outDoc.writeTo(it) }
+            outDoc.close()
+
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            destFile.length()
+        } catch (_: Exception) {
+            runCatching { outDoc.close() }
+            runCatching { tmpFile.delete() }
+            null
+        }
     }
 
     fun getLibraryDir(context: Context): File =
@@ -689,7 +884,7 @@ object PdfCoreEngine {
         sourceDoc: DocumentEntity,
         annotations: List<AnnotationEntity>
     ): DocumentEntity? = withContext(Dispatchers.IO) {
-        val srcFile = File(sourceDoc.filePath)
+        val srcFile = getCleanSourcePdfFile(context, sourceDoc)
         if (!srcFile.exists()) return@withContext null
         val pageCount = getPdfPageCount(srcFile)
         if (pageCount <= 0) return@withContext null
@@ -1221,16 +1416,23 @@ object PdfCoreEngine {
         return true
     }
 
-    fun pinDocumentToHomeScreen(context: Context, doc: DocumentEntity): Boolean {
+    fun pinDocumentToHomeScreen(
+        context: Context,
+        doc: DocumentEntity,
+        coverBitmap: Bitmap? = null
+    ): Boolean {
         if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) return false
         val intent = Intent(context, MainActivity::class.java).apply {
             action = "com.example.ACTION_OPEN_DOCUMENT"
             putExtra("doc_id", doc.id)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
+        val fmtLabel = DocFormat.entries.firstOrNull { it.name == doc.format }?.displayLabel ?: "PDF"
+        val iconBmp = SecurityBackupEngine.createPdfShortcutBitmap(coverBitmap, fmtLabel)
         val shortcut = ShortcutInfoCompat.Builder(context, "folio_doc_${doc.id}")
             .setShortLabel(doc.title.take(18))
             .setLongLabel(doc.title.take(30))
-            .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
+            .setIcon(IconCompat.createWithBitmap(iconBmp))
             .setIntent(intent)
             .build()
         return ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)

@@ -27,8 +27,16 @@ import com.example.data.SupportedLanguage
 import com.example.data.UserSettings
 import com.example.data.VocabWordEntity
 import com.example.data.VoiceNoteEntity
+import android.content.Intent
+import android.provider.DocumentsContract
 import com.example.engine.AllDocumentParser
 import com.example.engine.BlankPageTemplate
+import com.example.engine.DriveAnnotationSyncPayload
+import com.example.engine.DriveBreadcrumb
+import com.example.engine.DriveItem
+import com.example.engine.DriveSyncedAnnotation
+import com.example.engine.GoogleDriveEngine
+import com.example.engine.OnlineDictionaryEngine
 import com.example.engine.PageOrganizerItem
 import com.example.engine.PdfCompareSummary
 import com.example.engine.PdfConverterTools
@@ -71,9 +79,20 @@ enum class MainDestination {
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     RECENT("Recent"),
-    FAVORITES("Favorites"),
-    FOLDERS("Folders")
+    FAVORITES("Starred"),
+    FOLDERS("Folders"),
+    DRIVE("Drive")
 }
+
+data class GoogleDriveUiState(
+    val isConnected: Boolean = false,
+    val items: List<DriveItem> = emptyList(),
+    val breadcrumbs: List<DriveBreadcrumb> = listOf(DriveBreadcrumb("root", "My Drive")),
+    val isLoading: Boolean = false,
+    val isSyncingFolder: Boolean = false,
+    val syncStatusText: String = "",
+    val errorMessage: String? = null
+)
 
 enum class ReaderToolSection {
     NONE,
@@ -169,7 +188,10 @@ data class ReaderUiState(
     val isTranslatingAllPages: Boolean = false,
     val translationProgressLabel: String = "",
     val isRecordingVoiceNote: Boolean = false,
-    val playingVoiceNoteId: Long? = null
+    val playingVoiceNoteId: Long? = null,
+    val showSaveEditPrompt: Boolean = false,
+    val isSavingPdfChanges: Boolean = false,
+    val driveSyncBadgeText: String = ""
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -190,6 +212,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     private val docTranslationCache = mutableMapOf<Pair<Long, String>, MutableMap<Int, String>>()
     private val docOverlayTranslationCache = mutableMapOf<Pair<Long, String>, MutableMap<Int, List<TranslatedTextBlock>>>()
     private var wholeViewTranslationJob: Job? = null
+    private var autoSavePdfJob: Job? = null
+    private var fastSidecarPushJob: Job? = null
+    private var driveLivePollJob: Job? = null
+    private var editingSessionSnapshot: List<AnnotationEntity>? = null
+    private var editingSessionDocId: Long? = null
 
     val downloadedFontIds: StateFlow<Set<String>> = PdfFontManager.downloadedFontIds
     val downloadingFontId: StateFlow<String?> = PdfFontManager.downloadingFontId
@@ -254,6 +281,27 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _wordLookup = MutableStateFlow<WordLookupState?>(null)
     val wordLookup: StateFlow<WordLookupState?> = _wordLookup.asStateFlow()
+
+    private val _vocabOnlineLookup = MutableStateFlow<WordLookupState?>(null)
+    val vocabOnlineLookup: StateFlow<WordLookupState?> = _vocabOnlineLookup.asStateFlow()
+
+    private val _driveState = MutableStateFlow(GoogleDriveUiState())
+    val driveState: StateFlow<GoogleDriveUiState> = _driveState.asStateFlow()
+
+    private var driveAccessToken: String? = null
+    private var pendingDriveSyncTarget: Pair<String, String>? = null
+    private var pendingSaveToDriveDocId: Long? = null
+    private val pendingDriveUploadDocIds = mutableSetOf<Long>()
+    private val pendingFastSyncDocIds = mutableSetOf<Long>()
+    private val lastSeenSidecarModTime = mutableMapOf<String, String>()
+    private val lastAppliedSyncRevision = mutableMapOf<String, Long>()
+    private val bakedPdfMetaByDriveId = mutableMapOf<String, Pair<String, Set<String>>>()
+    private val syncDeviceId: String by lazy {
+        val prefs = appContext.getSharedPreferences("foliopdf_sync_prefs", android.content.Context.MODE_PRIVATE)
+        prefs.getString("device_id", null) ?: java.util.UUID.randomUUID().toString().also {
+            prefs.edit().putString("device_id", it).apply()
+        }
+    }
 
     private val _isToolBusy = MutableStateFlow(false)
     val isToolBusy: StateFlow<Boolean> = _isToolBusy.asStateFlow()
@@ -322,25 +370,38 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         if (dest != MainDestination.VAULT) {
             _returnToReaderFromVocab.value = false
         }
+        if (dest != MainDestination.READER) {
+            stopDriveLiveSyncPolling()
+        }
         _currentDestination.value = dest
     }
 
     fun openVocabularyFromReader() {
         _returnToReaderFromVocab.value = (_currentDestination.value == MainDestination.READER && _readerState.value.activeDocId != null)
+        stopDriveLiveSyncPolling()
         _currentDestination.value = MainDestination.VAULT
     }
 
     fun navigateBackFromDestination() {
         when (_currentDestination.value) {
+            MainDestination.LIBRARY -> {
+                if (_libraryFilter.value == LibraryFilter.DRIVE && _driveState.value.breadcrumbs.size > 1) {
+                    navigateDriveUp()
+                } else if (_selectedFolder.value != null) {
+                    _selectedFolder.value = null
+                }
+            }
             MainDestination.VAULT -> {
                 if (_returnToReaderFromVocab.value && _readerState.value.activeDocId != null) {
                     _returnToReaderFromVocab.value = false
                     _currentDestination.value = MainDestination.READER
+                    _readerState.value.activeDocId?.let { startDriveLiveSyncPollingIfNeeded(it) }
                 } else {
                     _currentDestination.value = MainDestination.LIBRARY
                 }
             }
             MainDestination.READER -> {
+                stopDriveLiveSyncPolling()
                 _currentDestination.value = MainDestination.LIBRARY
             }
             else -> {
@@ -459,7 +520,21 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             _currentDestination.value = MainDestination.READER
+            _readerState.update {
+                it.copy(driveSyncBadgeText = if (doc.driveFileId.isNotBlank()) "Drive Live Sync" else "")
+            }
             loadPageForActiveDocument(doc, doc.currentPage, clearCache = changedDoc)
+            if (doc.driveFileId.isNotBlank()) {
+                startDriveLiveSyncPollingIfNeeded(doc.id)
+                if (!driveAccessToken.isNullOrBlank()) {
+                    launch {
+                        pullLatestSidecarNow(doc.id, forceCheck = true)
+                        pullLatestFromDriveIfNewer(doc.id)
+                    }
+                }
+            } else {
+                stopDriveLiveSyncPolling()
+            }
         }
     }
 
@@ -521,7 +596,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             }
             val startPage = secondDoc.currentPage.coerceIn(0, (secondDoc.pageCount - 1).coerceAtLeast(0))
             val bmp = if (secondDoc.format == DocFormat.PDF.name) {
-                renderPageWithSettings(File(secondDoc.filePath), startPage, targetWidthPx = 760)
+                renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, secondDoc), startPage, targetWidthPx = 760)
             } else null
             val initialMap = if (bmp != null) mapOf(startPage to bmp) else emptyMap()
             _readerState.update { rs ->
@@ -562,7 +637,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val clamped = pageIndex.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
             val existing = _readerState.value.splitSecondaryBitmaps[clamped]
             val bmp = existing ?: if (doc.format == DocFormat.PDF.name) {
-                renderPageWithSettings(File(doc.filePath), clamped, targetWidthPx = 760)
+                renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), clamped, targetWidthPx = 760)
             } else null
             _readerState.update { rs ->
                 val updated = if (bmp != null) trimBitmapCache(rs.splitSecondaryBitmaps + (clamped to bmp), clamped, 8) else rs.splitSecondaryBitmaps
@@ -588,7 +663,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val doc = repository.getDocumentById(secondId) ?: return@launch
                 if (doc.format != DocFormat.PDF.name || pageIndex !in 0 until doc.pageCount) return@launch
-                val bmp = renderPageWithSettings(File(doc.filePath), pageIndex, targetWidthPx = 760) ?: return@launch
+                val bmp = renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIndex, targetWidthPx = 760) ?: return@launch
                 if (_readerState.value.secondarySplitDocId == secondId) {
                     _readerState.update { rs ->
                         rs.copy(
@@ -706,7 +781,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val doc = repository.getDocumentById(docId) ?: return@launch
                 if (doc.format != DocFormat.PDF.name || pageIndex !in 0 until doc.pageCount) return@launch
-                val bmp = renderPageWithSettings(File(doc.filePath), pageIndex, targetWidthPx = 1040) ?: return@launch
+                val bmp = renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIndex, targetWidthPx = 1040) ?: return@launch
                 if (_readerState.value.activeDocId == docId) {
                     _readerState.update { rs ->
                         val center = doc.currentPage
@@ -759,7 +834,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             if (clearCache) {
                 wordBoxCache.keys.removeAll { it.first == doc.id }
             }
-            val file = File(doc.filePath)
+            val file = PdfCoreEngine.getCleanSourcePdfFile(appContext, doc)
             val existingMap = if (clearCache) emptyMap() else _readerState.value.pageBitmaps
             val bmp = existingMap[pageIndex] ?: renderPageWithSettings(file, pageIndex, targetWidthPx = 1080)
             val isBookSpread = currentSettings.pdfScrollMode == PdfScrollMode.BOOK_SPREAD || _readerState.value.isDoublePageBookView
@@ -963,7 +1038,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val pageBmp = _readerState.value.pageBitmaps[pageIndex]
                 ?: if (doc.format == DocFormat.PDF.name) {
-                    renderPageWithSettings(File(doc.filePath), pageIndex, targetWidthPx = 1040)
+                    renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIndex, targetWidthPx = 1040)
                 } else null
 
             // For PDFs: preserve exact original PDF formatting by translating line-level blocks
@@ -1209,20 +1284,435 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             _wordLookup.value = null
         }
         if (section == ReaderToolSection.HIGHLIGHT) {
+            editingSessionSnapshot = null
+            editingSessionDocId = null
             val activeDocId = _readerState.value.activeDocId
             val currentPage = allDocuments.value.firstOrNull { it.id == activeDocId }?.currentPage ?: 0
             ensurePageWordBoxes(currentPage)
             ensurePageWordBoxes(currentPage + 1)
+        } else if (section != ReaderToolSection.NONE) {
+            val activeDocId = _readerState.value.activeDocId
+            if (activeDocId != null) {
+                viewModelScope.launch {
+                    editingSessionDocId = activeDocId
+                    editingSessionSnapshot = repository.getAnnotationsSnapshot(activeDocId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Called when tapping Done or Back from an active tool mode:
+     * - Highlight / Underline / Strikethrough auto-save directly into the PDF with zero prompt.
+     * - All other editing modes (Edit PDF, Draw, Fill & Sign, Comment) ask to save if edits were made!
+     */
+    fun requestCloseToolSection() {
+        val rs = _readerState.value
+        val section = rs.activeToolSection
+        if (section == ReaderToolSection.NONE || section == ReaderToolSection.HIGHLIGHT) {
+            closeToolSection()
+            return
+        }
+        val docId = rs.activeDocId
+        val snapshot = editingSessionSnapshot
+        if (docId == null || snapshot == null || editingSessionDocId != docId) {
+            closeToolSection()
+            return
+        }
+        viewModelScope.launch {
+            val current = repository.getAnnotationsSnapshot(docId)
+            val hasChanges = annotationsDiffer(snapshot, current)
+            if (hasChanges) {
+                _readerState.update { it.copy(showSaveEditPrompt = true) }
+            } else {
+                closeToolSection()
+            }
+        }
+    }
+
+    fun dismissSaveEditPrompt() {
+        _readerState.update { it.copy(showSaveEditPrompt = false) }
+    }
+
+    fun confirmSaveEditsToPdf(closeAfter: Boolean = true) {
+        viewModelScope.launch {
+            val docId = _readerState.value.activeDocId ?: run {
+                if (closeAfter) closeToolSection()
+                return@launch
+            }
+            val doc = repository.getDocumentById(docId) ?: run {
+                if (closeAfter) closeToolSection()
+                return@launch
+            }
+            autoSavePdfJob?.cancel()
+            _readerState.update { it.copy(showSaveEditPrompt = false, isSavingPdfChanges = true) }
+            try {
+                val anns = repository.getAnnotationsSnapshot(docId)
+                var savedLocally = false
+                if (doc.format == DocFormat.PDF.name) {
+                    val newLen = PdfCoreEngine.saveAnnotationsIntoPdfFile(appContext, doc, anns)
+                    if (newLen != null) {
+                        repository.updateDocument(doc.copy(fileSizeBytes = newLen))
+                        savedLocally = true
+                    }
+                }
+                editingSessionDocId = docId
+                editingSessionSnapshot = anns
+                if (savedLocally && doc.driveFileId.isNotBlank()) {
+                    uploadSavedDocumentToDrive(docId, showSuccessToast = true)
+                } else {
+                    emitMessage("Saved changes to PDF")
+                }
+            } finally {
+                _readerState.update { it.copy(isSavingPdfChanges = false) }
+                if (closeAfter) closeToolSection()
+            }
+        }
+    }
+
+    fun discardUnsavedEditsAndClose() {
+        viewModelScope.launch {
+            val docId = _readerState.value.activeDocId
+            val snapshot = editingSessionSnapshot
+            _readerState.update { it.copy(showSaveEditPrompt = false) }
+            if (docId != null && snapshot != null && editingSessionDocId == docId) {
+                val current = repository.getAnnotationsSnapshot(docId)
+                val snapById = snapshot.associateBy { it.id }
+                val curById = current.associateBy { it.id }
+                // Delete annotations added during this editing session
+                current.forEach { ann ->
+                    if (!snapById.containsKey(ann.id)) {
+                        repository.deleteAnnotationById(ann.id)
+                    }
+                }
+                // Restore modified or deleted annotations from session snapshot
+                snapshot.forEach { orig ->
+                    val now = curById[orig.id]
+                    if (now == null) {
+                        repository.insertAnnotation(orig)
+                    } else if (now != orig) {
+                        repository.updateAnnotation(orig)
+                    }
+                }
+            }
+            closeToolSection()
         }
     }
 
     fun closeToolSection() {
+        editingSessionSnapshot = null
+        editingSessionDocId = null
         _readerState.update {
             it.copy(
                 activeToolSection = ReaderToolSection.NONE,
-                activeTool = EditorToolMode.NONE
+                activeTool = EditorToolMode.NONE,
+                showSaveEditPrompt = false
             )
         }
+    }
+
+    private fun annotationsDiffer(a: List<AnnotationEntity>, b: List<AnnotationEntity>): Boolean {
+        if (a.size != b.size) return true
+        val mapA = a.associateBy { it.id }
+        return b.any { item -> mapA[item.id] != item }
+    }
+
+    private fun annotationSyncUid(ann: AnnotationEntity): String =
+        "${ann.createdAt}_${(ann.xNorm * 10000).toInt()}_${(ann.yNorm * 10000).toInt()}_${ann.pageIndex}_${ann.type}"
+
+    private fun scheduleAutoSaveActivePdf(docId: Long) {
+        // 1. INSTANT LIVE SYNC (~120ms debounce): sends ~2KB highlight JSON to Google Drive
+        // so Device 2 displays the 1st stroke automatically within ~1-2 seconds!
+        fastSidecarPushJob?.cancel()
+        fastSidecarPushJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(120L)
+            pushFastSidecarForDoc(docId)
+        }
+
+        // 2. BACKGROUND PDF FILE BAKE (~2.8s debounce after pausing strokes):
+        // burns highlights permanently into the actual PDF file & updates Google Drive PDF
+        autoSavePdfJob?.cancel()
+        autoSavePdfJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(2800L)
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            if (doc.format != DocFormat.PDF.name) return@launch
+            val anns = repository.getAnnotationsSnapshot(docId)
+            val newLen = PdfCoreEngine.saveAnnotationsIntoPdfFile(appContext, doc, anns)
+            if (newLen != null) {
+                repository.updateDocument(doc.copy(fileSizeBytes = newLen))
+                if (doc.driveFileId.isNotBlank()) {
+                    uploadSavedDocumentToDrive(docId, showSuccessToast = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun pushFastSidecarForDoc(docId: Long) {
+        val doc = repository.getDocumentById(docId) ?: return
+        if (doc.driveFileId.isBlank() || doc.format != DocFormat.PDF.name) return
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            pendingFastSyncDocIds.add(docId)
+            return
+        }
+        if (_readerState.value.activeDocId == docId) {
+            _readerState.update { it.copy(driveSyncBadgeText = "Syncing…") }
+        }
+        val anns = repository.getAnnotationsSnapshot(docId)
+        val rev = System.currentTimeMillis()
+        val bakedMeta = bakedPdfMetaByDriveId[doc.driveFileId]
+        val payload = DriveAnnotationSyncPayload(
+            revision = rev,
+            senderDeviceId = syncDeviceId,
+            bakedPdfModifiedTime = bakedMeta?.first ?: doc.driveModifiedTime,
+            bakedUids = bakedMeta?.second ?: emptySet(),
+            annotations = anns.map { ann ->
+                DriveSyncedAnnotation(
+                    uid = annotationSyncUid(ann),
+                    pageIndex = ann.pageIndex,
+                    type = ann.type,
+                    colorArgb = ann.colorArgb,
+                    xNorm = ann.xNorm,
+                    yNorm = ann.yNorm,
+                    widthNorm = ann.widthNorm,
+                    heightNorm = ann.heightNorm,
+                    strokePointsJson = ann.strokePointsJson,
+                    textContent = ann.textContent,
+                    extraPathOrLabel = ann.extraPathOrLabel,
+                    createdAt = ann.createdAt
+                )
+            }
+        )
+        val res = GoogleDriveEngine.pushAnnotationSyncJson(token, doc.driveFileId, payload)
+        res.onSuccess { newSidecarModTime ->
+            pendingFastSyncDocIds.remove(docId)
+            if (newSidecarModTime.isNotBlank()) {
+                lastSeenSidecarModTime[doc.driveFileId] = newSidecarModTime
+            }
+            lastAppliedSyncRevision[doc.driveFileId] = rev
+            if (_readerState.value.activeDocId == docId) {
+                _readerState.update { it.copy(driveSyncBadgeText = "Synced") }
+            }
+        }.onFailure { err ->
+            pendingFastSyncDocIds.add(docId)
+            val msg = err.localizedMessage.orEmpty()
+            if (msg.contains("expired", ignoreCase = true) || msg.contains("Reconnect", ignoreCase = true)) {
+                driveAccessToken = null
+                _driveState.update { it.copy(isConnected = false, errorMessage = msg) }
+                if (_readerState.value.activeDocId == docId) {
+                    _readerState.update { it.copy(driveSyncBadgeText = "Reconnect Drive") }
+                }
+            }
+        }
+    }
+
+    private fun startDriveLiveSyncPollingIfNeeded(docId: Long) {
+        driveLivePollJob?.cancel()
+        driveLivePollJob = viewModelScope.launch {
+            while (_currentDestination.value == MainDestination.READER && _readerState.value.activeDocId == docId) {
+                kotlinx.coroutines.delay(1500L)
+                if (_currentDestination.value != MainDestination.READER || _readerState.value.activeDocId != docId) break
+                pullLatestSidecarNow(docId, forceCheck = false)
+            }
+        }
+    }
+
+    private fun stopDriveLiveSyncPolling() {
+        driveLivePollJob?.cancel()
+        driveLivePollJob = null
+    }
+
+    private suspend fun pullLatestSidecarNow(docId: Long, forceCheck: Boolean) {
+        val doc = repository.getDocumentById(docId) ?: return
+        if (doc.driveFileId.isBlank() || doc.format != DocFormat.PDF.name) return
+        val token = driveAccessToken ?: return
+        // Never overwrite un-pushed local strokes on this device
+        if (docId in pendingFastSyncDocIds) {
+            pushFastSidecarForDoc(docId)
+            return
+        }
+
+        val metaRes = GoogleDriveEngine.checkSyncSidecarMeta(token, doc.driveFileId)
+        val (sidecarId, remoteModTime) = metaRes.getOrElse { err ->
+            if (err.localizedMessage?.contains("expired", ignoreCase = true) == true) {
+                driveAccessToken = null
+                _driveState.update { it.copy(isConnected = false) }
+            }
+            return
+        } ?: return
+
+        val prevModTime = lastSeenSidecarModTime[doc.driveFileId]
+        if (!forceCheck && remoteModTime.isNotBlank() && remoteModTime == prevModTime) return
+
+        val payload = GoogleDriveEngine.fetchAnnotationSyncJson(token, sidecarId).getOrNull() ?: return
+        if (remoteModTime.isNotBlank()) {
+            lastSeenSidecarModTime[doc.driveFileId] = remoteModTime
+        }
+        if (payload.senderDeviceId == syncDeviceId) return
+        val lastRev = lastAppliedSyncRevision[doc.driveFileId] ?: 0L
+        if (!forceCheck && payload.revision <= lastRev) return
+        lastAppliedSyncRevision[doc.driveFileId] = payload.revision
+        bakedPdfMetaByDriveId[doc.driveFileId] = payload.bakedPdfModifiedTime to payload.bakedUids
+
+        // Filter out annotations already permanently baked into this device's downloaded PDF version
+        val localPdfHasBaked = payload.bakedPdfModifiedTime.isNotBlank() &&
+            doc.driveModifiedTime.isNotBlank() &&
+            doc.driveModifiedTime >= payload.bakedPdfModifiedTime
+        val desiredRemote = payload.annotations.filterNot { localPdfHasBaked && it.uid in payload.bakedUids }
+
+        val currentLocal = repository.getAnnotationsSnapshot(docId)
+        val currentByUid = currentLocal.associateBy { annotationSyncUid(it) }
+        val desiredUids = desiredRemote.map { it.uid }.toSet()
+
+        // Remove annotations deleted on the other device
+        currentLocal.forEach { localAnn ->
+            if (annotationSyncUid(localAnn) !in desiredUids) {
+                repository.deleteAnnotationById(localAnn.id)
+            }
+        }
+        // Insert new highlight/annotation strokes from the other device immediately!
+        var addedAny = false
+        desiredRemote.forEach { remoteAnn ->
+            if (!currentByUid.containsKey(remoteAnn.uid)) {
+                repository.insertAnnotation(
+                    AnnotationEntity(
+                        documentId = docId,
+                        pageIndex = remoteAnn.pageIndex,
+                        type = remoteAnn.type,
+                        colorArgb = remoteAnn.colorArgb,
+                        xNorm = remoteAnn.xNorm,
+                        yNorm = remoteAnn.yNorm,
+                        widthNorm = remoteAnn.widthNorm,
+                        heightNorm = remoteAnn.heightNorm,
+                        strokePointsJson = remoteAnn.strokePointsJson,
+                        textContent = remoteAnn.textContent,
+                        extraPathOrLabel = remoteAnn.extraPathOrLabel,
+                        createdAt = remoteAnn.createdAt
+                    )
+                )
+                addedAny = true
+            }
+        }
+        if (_readerState.value.activeDocId == docId && addedAny) {
+            _readerState.update { it.copy(driveSyncBadgeText = "Live synced") }
+        }
+    }
+
+    private suspend fun uploadSavedDocumentToDrive(docId: Long, showSuccessToast: Boolean) {
+        val doc = repository.getDocumentById(docId) ?: return
+        if (doc.driveFileId.isBlank() || doc.format != DocFormat.PDF.name) return
+        val localFile = File(doc.filePath)
+        if (!localFile.exists() || localFile.length() == 0L) return
+
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            pendingDriveUploadDocIds.add(docId)
+            if (showSuccessToast) {
+                emitMessage("Saved locally — reconnect Google Drive to sync across devices")
+            }
+            return
+        }
+
+        val uploadRes = GoogleDriveEngine.uploadPdfUpdateToDrive(
+            accessToken = token,
+            driveFileId = doc.driveFileId,
+            localPdfFile = localFile
+        )
+        uploadRes.onSuccess { newModifiedTime ->
+            pendingDriveUploadDocIds.remove(docId)
+            val resolvedModTime = newModifiedTime.ifBlank { doc.driveModifiedTime }
+            repository.updateDriveSyncMeta(
+                docId = docId,
+                driveFileId = doc.driveFileId,
+                modifiedTime = resolvedModTime,
+                fileSizeBytes = localFile.length()
+            )
+            // Record which annotation UIDs are now baked into the Drive PDF binary
+            val bakedUids = repository.getAnnotationsSnapshot(docId).map { annotationSyncUid(it) }.toSet()
+            bakedPdfMetaByDriveId[doc.driveFileId] = resolvedModTime to bakedUids
+            pushFastSidecarForDoc(docId)
+            _docThumbnails.update { it - docId }
+            if (_readerState.value.activeDocId == docId) {
+                _readerState.update { it.copy(driveSyncBadgeText = "Synced") }
+            }
+            if (showSuccessToast) {
+                emitMessage("Saved & synced to Google Drive")
+            }
+        }.onFailure { err ->
+            pendingDriveUploadDocIds.add(docId)
+            val msg = err.localizedMessage.orEmpty()
+            if (msg.contains("expired", ignoreCase = true) || msg.contains("Reconnect", ignoreCase = true)) {
+                driveAccessToken = null
+                _driveState.update { it.copy(isConnected = false, errorMessage = msg) }
+                if (showSuccessToast) emitMessage(msg)
+            } else if (showSuccessToast) {
+                emitMessage("Saved locally — will sync to Google Drive when online")
+            }
+        }
+    }
+
+    private suspend fun pullLatestFromDriveIfNewer(
+        docId: Long,
+        knownRemoteModifiedTime: String? = null
+    ): Boolean {
+        val doc = repository.getDocumentById(docId) ?: return false
+        if (doc.driveFileId.isBlank() || doc.format != DocFormat.PDF.name) return false
+        val token = driveAccessToken ?: return false
+
+        // If this device has pending local edits waiting for upload, push them instead of overwriting
+        if (docId in pendingDriveUploadDocIds) {
+            uploadSavedDocumentToDrive(docId, showSuccessToast = true)
+            return false
+        }
+
+        val remoteModTime = if (!knownRemoteModifiedTime.isNullOrBlank()) {
+            knownRemoteModifiedTime
+        } else {
+            GoogleDriveEngine.fetchDriveFileModifiedTime(token, doc.driveFileId).getOrElse { err ->
+                val msg = err.localizedMessage.orEmpty()
+                if (msg.contains("expired", ignoreCase = true)) {
+                    driveAccessToken = null
+                    _driveState.update { it.copy(isConnected = false) }
+                }
+                return false
+            }
+        }
+
+        if (remoteModTime.isBlank()) return false
+        val isRemoteNewer = remoteModTime != doc.driveModifiedTime &&
+            (doc.driveModifiedTime.isBlank() || remoteModTime > doc.driveModifiedTime)
+        if (!isRemoteNewer) return false
+
+        val localFile = File(doc.filePath)
+        val pullRes = GoogleDriveEngine.downloadDriveFileOverwrite(token, doc.driveFileId, localFile)
+        if (pullRes.isFailure) return false
+
+        // Newly pulled Drive PDF already contains baked highlights/edits from the other device:
+        // remove old original backup and clear stale local overlays so nothing is double-drawn.
+        runCatching { PdfCoreEngine.getOriginalBackupFile(appContext, doc.id).delete() }
+        repository.clearAnnotationsForDocument(doc.id)
+        wordBoxCache.keys.removeAll { it.first == doc.id }
+        markupWordBoxCache.keys.removeAll { it.first == doc.id }
+        _docThumbnails.update { it - doc.id }
+
+        val newPageCount = kotlin.math.max(1, PdfCoreEngine.getPdfPageCount(localFile))
+        repository.updateDrivePulledDocument(
+            docId = doc.id,
+            driveFileId = doc.driveFileId,
+            modifiedTime = remoteModTime,
+            fileSizeBytes = localFile.length(),
+            pageCount = newPageCount
+        )
+
+        if (_readerState.value.activeDocId == doc.id) {
+            val refreshed = repository.getDocumentById(doc.id)
+            if (refreshed != null) {
+                val safePage = refreshed.currentPage.coerceIn(0, (newPageCount - 1).coerceAtLeast(0))
+                loadPageForActiveDocument(refreshed, safePage, clearCache = true)
+                emitMessage("Synced latest highlights from Google Drive")
+            }
+        }
+        return true
     }
 
     fun setEditorTool(tool: EditorToolMode) {
@@ -1331,6 +1821,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     extraPathOrLabel = extraPathOrLabel
                 )
             )
+            if (type in setOf(AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKETHROUGH)) {
+                scheduleAutoSaveActivePdf(docId)
+            }
         }
     }
 
@@ -1366,7 +1859,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 val existingBmp = _readerState.value.pageBitmaps[pageIndex]
                     ?: if (pageIndex == doc.currentPage) _readerState.value.currentPageBitmap else null
                 val bmp = existingBmp ?: PdfCoreEngine.renderPdfPage(
-                    file = File(doc.filePath),
+                    file = PdfCoreEngine.getCleanSourcePdfFile(appContext, doc),
                     pageIndex = pageIndex,
                     targetWidthPx = 1100
                 ) ?: return@launch
@@ -1406,7 +1899,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             if (words.isNullOrEmpty()) {
                 val bmp = _readerState.value.pageBitmaps[targetPage]
                     ?: if (targetPage == doc.currentPage) _readerState.value.currentPageBitmap else null
-                    ?: PdfCoreEngine.renderPdfPage(File(doc.filePath), targetPage, targetWidthPx = 1100)
+                    ?: PdfCoreEngine.renderPdfPage(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), targetPage, targetWidthPx = 1100)
                 if (bmp != null) {
                     words = PdfCoreEngine.detectWordBoundingBoxes(bmp, includeAllTokens = true)
                     markupWordBoxCache[key] = words
@@ -1426,11 +1919,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 endY = endY,
                 isSingleTap = isSingleTap
             )
+            if (lineRects.isEmpty()) return@launch
             val color = _readerState.value.activeColorArgb
             val groupTag = "grp:${System.currentTimeMillis()}"
             lineRects.forEach { box ->
-                val wNorm = (box.rightNorm - box.leftNorm).coerceIn(0.015f, 0.98f)
-                val hNorm = (box.bottomNorm - box.topNorm).coerceIn(0.012f, 0.16f)
+                val wNorm = (box.rightNorm - box.leftNorm).coerceIn(0.012f, 0.98f)
+                val hNorm = (box.bottomNorm - box.topNorm).coerceIn(0.010f, 0.16f)
                 repository.insertAnnotation(
                     AnnotationEntity(
                         documentId = docId,
@@ -1446,6 +1940,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
+            // Highlight, Underline, and Strikethrough auto-save directly into the PDF file!
+            scheduleAutoSaveActivePdf(docId)
         }
     }
 
@@ -1635,7 +2131,19 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteAnnotation(id: Long) {
-        viewModelScope.launch { repository.deleteAnnotationById(id) }
+        viewModelScope.launch {
+            val target = activeAnnotations.value.firstOrNull { it.id == id }
+            repository.deleteAnnotationById(id)
+            val docId = _readerState.value.activeDocId
+            if (docId != null && target != null && target.type in setOf(
+                    AnnotationType.HIGHLIGHT.name,
+                    AnnotationType.UNDERLINE.name,
+                    AnnotationType.STRIKETHROUGH.name
+                )
+            ) {
+                scheduleAutoSaveActivePdf(docId)
+            }
+        }
     }
 
     fun undoLastAnnotation() {
@@ -1649,6 +2157,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } else {
                 repository.deleteAnnotationById(last.id)
+            }
+            val docId = _readerState.value.activeDocId
+            if (docId != null && (_readerState.value.activeToolSection == ReaderToolSection.HIGHLIGHT ||
+                    last.type in setOf(AnnotationType.HIGHLIGHT.name, AnnotationType.UNDERLINE.name, AnnotationType.STRIKETHROUGH.name))
+            ) {
+                scheduleAutoSaveActivePdf(docId)
             }
         }
     }
@@ -1665,6 +2179,14 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (hit != null) {
                 repository.deleteAnnotationById(hit.id)
+                if (hit.type in setOf(
+                        AnnotationType.HIGHLIGHT.name,
+                        AnnotationType.UNDERLINE.name,
+                        AnnotationType.STRIKETHROUGH.name
+                    )
+                ) {
+                    scheduleAutoSaveActivePdf(docId)
+                }
                 emitMessage("Erased ${hit.type.lowercase().replace('_', ' ')}")
             }
         }
@@ -1677,7 +2199,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val pageIdx = doc.currentPage
             val bmp = _readerState.value.pageBitmaps[pageIdx]
                 ?: _readerState.value.currentPageBitmap
-                ?: renderPageWithSettings(File(doc.filePath), pageIdx, 1080)
+                ?: renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIdx, 1080)
             if (bmp == null) {
                 emitMessage("No PDF page loaded for Smart Redact.")
                 return@launch
@@ -1794,6 +2316,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         val autoAdd = settings.value.autoAddVocabOnTap
         val alreadyExists = allVocabWords.value.any { it.normalizedWord.equals(cleaned, ignoreCase = true) }
         val offline = OfflineDictionary.lookup(cleaned)
+        val displayWord = offline?.word ?: cleaned.replaceFirstChar { it.uppercase() }
 
         if (offline != null) {
             val translated = offline.meaningFor(lang)
@@ -1820,9 +2343,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                             sourceDocumentTitle = ""
                         )
                     )
-                    if (inserted) {
-                        WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
-                    }
+                    if (inserted) WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
                     _wordLookup.update { cur ->
                         if (cur?.word.equals(offline.word, ignoreCase = true)) {
                             cur?.copy(isSavedInVocabulary = true)
@@ -1830,79 +2351,172 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-        } else {
-            val displayWord = cleaned.replaceFirstChar { it.uppercase() }
-            _wordLookup.value = WordLookupState(
-                word = displayWord,
-                partOfSpeech = "Word",
-                englishMeaning = "Looking up English & ${lang.displayName} meanings…",
-                translatedMeaning = "…",
-                isSavedInVocabulary = alreadyExists,
-                isAiEnriching = true
-            )
-            viewModelScope.launch {
-                try {
-                    val contextSnippet = _readerState.value.currentPageText.take(350)
-                    val res = aiService.lookupWordOnline(cleaned, contextSnippet, lang.displayName)
-                    val finalWord = res.word.ifBlank { displayWord }
-                    var saved = allVocabWords.value.any { it.normalizedWord.equals(finalWord, ignoreCase = true) }
-                    if (autoAdd) {
-                        val inserted = repository.saveVocabWordUnique(
-                            VocabWordEntity(
-                                word = finalWord,
-                                normalizedWord = finalWord.lowercase(),
-                                partOfSpeech = res.partOfSpeech,
-                                englishMeaning = res.englishMeaning,
-                                translatedMeaning = res.translatedMeaning,
-                                languageCode = lang.code,
-                                exampleSentence = "",
-                                topicTag = "",
-                                sourceDocumentTitle = ""
-                            )
+            return
+        }
+
+        _wordLookup.value = WordLookupState(
+            word = displayWord,
+            partOfSpeech = "Word",
+            englishMeaning = "Looking up online…",
+            translatedMeaning = "…",
+            isSavedInVocabulary = alreadyExists,
+            isAiEnriching = true
+        )
+        viewModelScope.launch {
+            val contextSnippet = _readerState.value.currentPageText.take(350)
+            val resolved = resolveWordMeaningOnline(cleaned, contextSnippet, lang)
+            if (resolved != null) {
+                var saved = allVocabWords.value.any { it.normalizedWord.equals(resolved.word, ignoreCase = true) }
+                if (autoAdd) {
+                    val inserted = repository.saveVocabWordUnique(
+                        VocabWordEntity(
+                            word = resolved.word,
+                            normalizedWord = resolved.word.lowercase(),
+                            partOfSpeech = resolved.partOfSpeech,
+                            englishMeaning = resolved.englishMeaning,
+                            translatedMeaning = resolved.translatedMeaning,
+                            languageCode = lang.code,
+                            exampleSentence = resolved.exampleSentence,
+                            topicTag = "",
+                            sourceDocumentTitle = ""
                         )
-                        if (inserted) WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
-                        saved = true
-                    }
-                    _wordLookup.value = WordLookupState(
-                        word = finalWord,
-                        partOfSpeech = res.partOfSpeech,
-                        englishMeaning = res.englishMeaning,
-                        translatedMeaning = res.translatedMeaning,
-                        isSavedInVocabulary = saved,
-                        isAiEnriching = false
                     )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "Online dictionary enrichment failed", e)
-                    val fallbackMeaning = "Offline lookup unavailable — edit meaning in Vocabulary."
-                    var saved = alreadyExists
-                    if (autoAdd) {
-                        val inserted = repository.saveVocabWordUnique(
-                            VocabWordEntity(
-                                word = displayWord,
-                                normalizedWord = displayWord.lowercase(),
-                                partOfSpeech = "Word",
-                                englishMeaning = fallbackMeaning,
-                                translatedMeaning = displayWord,
-                                languageCode = lang.code,
-                                exampleSentence = "",
-                                topicTag = "",
-                                sourceDocumentTitle = ""
-                            )
-                        )
-                        if (inserted) WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
-                        saved = true
-                    }
-                    _wordLookup.value = WordLookupState(
-                        word = displayWord,
-                        partOfSpeech = "Word",
-                        englishMeaning = fallbackMeaning,
-                        translatedMeaning = displayWord,
-                        isSavedInVocabulary = saved,
-                        isAiEnriching = false
-                    )
+                    if (inserted) WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
+                    saved = true
                 }
+                _wordLookup.value = resolved.copy(isSavedInVocabulary = saved, isAiEnriching = false)
+            } else {
+                _wordLookup.value = WordLookupState(
+                    word = displayWord,
+                    partOfSpeech = "Word",
+                    englishMeaning = "Connect to the internet and tap again to look up.",
+                    translatedMeaning = "—",
+                    isSavedInVocabulary = alreadyExists,
+                    isAiEnriching = false
+                )
+            }
+        }
+    }
+
+    private suspend fun resolveWordMeaningOnline(
+        cleanedWord: String,
+        contextSnippet: String,
+        lang: SupportedLanguage
+    ): WordLookupState? {
+        val displayWord = cleanedWord.replaceFirstChar { it.uppercase() }
+        // 1. Fast real internet dictionary API (Free Dictionary + MyMemory online translation)
+        val internetRes = try {
+            OnlineDictionaryEngine.lookupOnline(cleanedWord, lang)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+
+        val hasGoodEnglish = !internetRes?.englishMeaning.isNullOrBlank()
+        val hasGoodTranslation = !internetRes?.translatedMeaning.isNullOrBlank() &&
+            !internetRes!!.translatedMeaning.equals(cleanedWord, ignoreCase = true)
+
+        if (hasGoodEnglish && (lang == SupportedLanguage.ENGLISH || hasGoodTranslation)) {
+            return WordLookupState(
+                word = internetRes!!.word,
+                partOfSpeech = internetRes.partOfSpeech,
+                englishMeaning = internetRes.englishMeaning,
+                translatedMeaning = internetRes.translatedMeaning,
+                exampleSentence = internetRes.exampleSentence
+            )
+        }
+
+        // 2. Enrich or complete with Gemini AI online dictionary
+        val aiRes = try {
+            aiService.lookupWordOnline(cleanedWord, contextSnippet, lang.displayName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini online dictionary lookup failed for '$cleanedWord'", e)
+            null
+        }
+
+        val finalEnglish = internetRes?.englishMeaning?.takeIf { it.isNotBlank() }
+            ?: aiRes?.englishMeaning?.takeIf { it.isNotBlank() && !it.contains("not found", ignoreCase = true) }
+            ?: ""
+        val finalTranslated = internetRes?.translatedMeaning?.takeIf {
+            it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
+        } ?: aiRes?.translatedMeaning?.takeIf {
+            it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
+        } ?: ""
+
+        if (finalEnglish.isBlank() && finalTranslated.isBlank()) {
+            return null
+        }
+
+        val pos = internetRes?.partOfSpeech?.takeIf { it.isNotBlank() && it != "Word" }
+            ?: aiRes?.partOfSpeech?.takeIf { it.isNotBlank() }
+            ?: "Word"
+
+        return WordLookupState(
+            word = aiRes?.word?.takeIf { it.isNotBlank() } ?: internetRes?.word ?: displayWord,
+            partOfSpeech = pos,
+            englishMeaning = finalEnglish.ifBlank { finalTranslated },
+            translatedMeaning = finalTranslated.ifBlank { finalEnglish },
+            exampleSentence = internetRes?.exampleSentence?.ifBlank { aiRes?.exampleSentence.orEmpty() }
+                ?: aiRes?.exampleSentence.orEmpty()
+        )
+    }
+
+    fun lookupWordOnlineForVocab(rawQuery: String) {
+        val cleaned = rawQuery.trim().replace(Regex("[^a-zA-Z'-]"), "").trim('\'', '-')
+        if (cleaned.length < 2) return
+        val lang = settings.value.language
+        val displayWord = cleaned.replaceFirstChar { it.uppercase() }
+        val alreadyExists = allVocabWords.value.any { it.normalizedWord.equals(cleaned, ignoreCase = true) }
+        _vocabOnlineLookup.value = WordLookupState(
+            word = displayWord,
+            partOfSpeech = "Word",
+            englishMeaning = "Looking up online…",
+            translatedMeaning = "…",
+            isSavedInVocabulary = alreadyExists,
+            isAiEnriching = true
+        )
+        viewModelScope.launch {
+            val resolved = resolveWordMeaningOnline(cleaned, "", lang)
+            if (resolved != null) {
+                val exists = allVocabWords.value.any { it.normalizedWord.equals(resolved.word, ignoreCase = true) }
+                _vocabOnlineLookup.value = resolved.copy(isSavedInVocabulary = exists, isAiEnriching = false)
+            } else {
+                _vocabOnlineLookup.value = WordLookupState(
+                    word = displayWord,
+                    partOfSpeech = "Word",
+                    englishMeaning = "Could not find online meaning. Check internet connection.",
+                    translatedMeaning = "—",
+                    isSavedInVocabulary = alreadyExists,
+                    isAiEnriching = false
+                )
+            }
+        }
+    }
+
+    fun clearVocabOnlineLookup() {
+        _vocabOnlineLookup.value = null
+    }
+
+    fun refreshVocabWordOnline(word: VocabWordEntity) {
+        viewModelScope.launch {
+            val lang = SupportedLanguage.fromCode(word.languageCode)
+            val resolved = resolveWordMeaningOnline(word.word, "", lang)
+            if (resolved != null) {
+                repository.updateVocabWord(
+                    word.copy(
+                        partOfSpeech = resolved.partOfSpeech,
+                        englishMeaning = resolved.englishMeaning,
+                        translatedMeaning = resolved.translatedMeaning,
+                        exampleSentence = resolved.exampleSentence.ifBlank { word.exampleSentence }
+                    )
+                )
+                WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
+                emitMessage("Updated \"${word.word}\" online")
+            } else {
+                emitMessage("Internet lookup unavailable right now.")
             }
         }
     }
@@ -2073,7 +2687,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runAiStudyGuide() {
         runSingleAiTool("AI Study Guide") { doc, text ->
-            aiService.generateStudyGuideStream(doc.title, text) { partial ->
+            aiService.generateStudyGuideStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
                 _aiPanelState.value = AiPanelState.Streaming("AI Study Guide", partial)
             }
         }
@@ -2081,7 +2695,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runAiMindMap() {
         runSingleAiTool("AI Mind Map") { doc, text ->
-            aiService.generateMindMapStream(doc.title, text) { partial ->
+            aiService.generateMindMapStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
                 _aiPanelState.value = AiPanelState.Streaming("AI Mind Map", partial)
             }
         }
@@ -2089,7 +2703,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runAiQuiz() {
         runSingleAiTool("AI Practice Quiz") { doc, text ->
-            aiService.generateQuizStream(doc.title, text) { partial ->
+            aiService.generateQuizStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
                 _aiPanelState.value = AiPanelState.Streaming("AI Practice Quiz", partial)
             }
         }
@@ -2097,7 +2711,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runAiPodcast() {
         runSingleAiTool("AI Audio Podcast Recap") { doc, text ->
-            val script = aiService.generatePodcastScriptStream(doc.title, text) { partial ->
+            val script = aiService.generatePodcastScriptStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
                 _aiPanelState.value = AiPanelState.Streaming("AI Audio Podcast Recap", partial)
             }
             if (script.isNotBlank()) {
@@ -2130,14 +2744,15 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val docId = _readerState.value.activeDocId ?: return@launch
             val doc = repository.getDocumentById(docId) ?: return@launch
             val text = _readerState.value.currentPageText.ifBlank { doc.extractedTextCache }
-            if (text.isBlank()) {
-                _aiPanelState.value = AiPanelState.Error("Run OCR first so there is readable text to analyze.")
+            val pageBmp = _readerState.value.currentPageBitmap
+            if (text.isBlank() && pageBmp == null) {
+                _aiPanelState.value = AiPanelState.Error("Open a PDF page to extract key vocabulary.")
                 return@launch
             }
             _aiPanelState.value = AiPanelState.Loading
             try {
                 val lang = settings.value.language
-                val words = aiService.extractKeyWords(text, lang.displayName)
+                val words = aiService.extractKeyWords(text, lang.displayName, pageBmp)
                 if (words.isEmpty()) {
                     _aiPanelState.value = AiPanelState.Error("No key vocabulary extracted.")
                 } else {
@@ -2198,21 +2813,62 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val docId = _readerState.value.activeDocId ?: return@launch
             val doc = repository.getDocumentById(docId) ?: return@launch
-            val pageIdx = doc.currentPage
-            val bmp = _readerState.value.pageBitmaps[pageIdx] ?: _readerState.value.currentPageBitmap
-            val lineBlocks = if (bmp != null) {
-                PdfCoreEngine.detectTextLineBlocks(bmp)
+            val pageIdx = doc.currentPage.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+            val isPdf = doc.format == DocFormat.PDF.name
+            val pdfFile = if (isPdf) PdfCoreEngine.getCleanSourcePdfFile(appContext, doc) else null
+
+            // Render on-demand for image/scanned PDFs so Auto-OCR works even before the bitmap finishes caching
+            var bmp = _readerState.value.pageBitmaps[pageIdx] ?: _readerState.value.currentPageBitmap
+            if (bmp == null && pdfFile != null) {
+                bmp = PdfCoreEngine.renderPdfPage(pdfFile, pageIdx, targetWidthPx = 1120)
+            }
+
+            var lineBlocks = if (bmp != null) {
+                _readerState.update { it.copy(isOcrRunning = true) }
+                try {
+                    var detected = PdfCoreEngine.detectTextLineBlocks(bmp)
+                    if (detected.isEmpty() && pdfFile != null) {
+                        // Auto-retry OCR with contrast boost for faint or scanned image PDFs
+                        val boosted = PdfCoreEngine.renderPdfPage(
+                            file = pdfFile,
+                            pageIndex = pageIdx,
+                            targetWidthPx = 1280,
+                            contrastBooster = true
+                        )
+                        if (boosted != null) {
+                            detected = PdfCoreEngine.detectTextLineBlocks(boosted)
+                        }
+                    }
+                    detected
+                } finally {
+                    _readerState.update { it.copy(isOcrRunning = false) }
+                }
             } else emptyList()
 
-            val ocrFallback = if (lineBlocks.isNotEmpty()) {
+            val ocrText = if (lineBlocks.isNotEmpty()) {
                 lineBlocks.joinToString("\n") { it.originalText }
             } else ""
 
-            val text = ocrFallback.ifBlank {
-                _readerState.value.currentPageText.ifBlank { doc.extractedTextCache }
+            if (ocrText.isNotBlank()) {
+                val marker = "--- Page ${pageIdx + 1} ---"
+                if (!doc.extractedTextCache.contains(marker)) {
+                    val updated = (doc.extractedTextCache + "\n\n$marker\n$ocrText").trim()
+                    repository.updateExtractedText(docId, updated)
+                }
+                _readerState.update { it.copy(currentPageText = ocrText) }
+            }
+
+            val text = ocrText.ifBlank {
+                extractTextForSpecificPage(doc.extractedTextCache, pageIdx).ifBlank { _readerState.value.currentPageText }
             }
             if (text.isBlank()) {
-                emitMessage("No readable text found on this page.")
+                if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
+                    goToPage(pageIdx + 1)
+                    kotlinx.coroutines.delay(450L)
+                    startAudiobookForActivePage()
+                } else {
+                    emitMessage("No readable text detected on page ${pageIdx + 1}.")
+                }
                 return@launch
             }
             val s = settings.value
@@ -2268,6 +2924,479 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _isToolBusy.value = false
             }
+        }
+    }
+
+    // --- Local Device Directory Folder Import (Zero-Permission SAF OpenDocumentTree) ---
+
+    fun importFolderFromTreeUri(treeUri: Uri) {
+        viewModelScope.launch {
+            _isToolBusy.value = true
+            try {
+                try {
+                    appContext.contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {
+                }
+
+                val (folderName, childUris) = withContext(Dispatchers.IO) {
+                    val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val derivedName = treeDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Device Folder" }
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+                    val projection = arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE
+                    )
+                    val found = mutableListOf<Uri>()
+                    val supportedExts = setOf("pdf", "docx", "xlsx", "pptx", "epub", "txt")
+                    appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        while (cursor.moveToNext()) {
+                            val docId = if (idCol >= 0) cursor.getString(idCol) else continue
+                            val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                            val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                            val ext = name.substringAfterLast('.', "").lowercase()
+                            if (ext in supportedExts || mime == "application/pdf") {
+                                found.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+                            }
+                        }
+                    }
+                    derivedName to found
+                }
+
+                val existingTitles = repository.getAllDocumentsSnapshot()
+                    .filter { it.folderName == folderName }
+                    .map { it.title.lowercase() }
+                    .toMutableSet()
+
+                var importedCount = 0
+                for (uri in childUris) {
+                    val doc = AllDocumentParser.importDocumentFromUri(appContext, uri, folderName = folderName)
+                    if (doc != null && existingTitles.add(doc.title.lowercase())) {
+                        repository.insertDocument(doc)
+                        importedCount++
+                    }
+                }
+                settingsRepo.setFolderPinned(folderName, true)
+                _libraryFilter.value = LibraryFilter.FOLDERS
+                _selectedFolder.value = folderName
+                emitMessage(
+                    if (importedCount > 0) "Added folder \"$folderName\" ($importedCount files)"
+                    else "Folder \"$folderName\" linked (no new supported files found)."
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Folder import failed", e)
+                emitMessage("Could not import folder: ${e.localizedMessage ?: "unknown error"}")
+            } finally {
+                _isToolBusy.value = false
+            }
+        }
+    }
+
+    // --- Folder Pin on Home & Android Home Screen Folder Shortcut ---
+
+    fun togglePinFolder(folderName: String) {
+        viewModelScope.launch {
+            val wasPinned = folderName in settings.value.pinnedFolders
+            settingsRepo.togglePinnedFolder(folderName)
+            emitMessage(if (wasPinned) "Unpinned \"$folderName\"" else "Pinned \"$folderName\" to Home")
+        }
+    }
+
+    fun pinFolderToAndroidHomeScreen(folderName: String) {
+        val isDrive = getSyncedDriveFolderId(folderName) != null
+        val ok = SecurityBackupEngine.pinFolderShortcutToHomeScreen(appContext, folderName, isDriveFolder = isDrive)
+        emitMessage(
+            if (ok) "Added \"$folderName\" desktop shortcut"
+            else "Launcher does not support pinned folder shortcuts."
+        )
+    }
+
+    fun removeFolder(folderName: String) {
+        viewModelScope.launch {
+            val docsInFolder = repository.getAllDocumentsSnapshot().filter { it.folderName == folderName }
+            docsInFolder.forEach { doc ->
+                closeReaderTab(doc.id)
+                File(doc.filePath).delete()
+                PdfCoreEngine.getOriginalBackupFile(appContext, doc.id).delete()
+                repository.deleteDocument(doc.id)
+            }
+            settingsRepo.removeFolderMetadata(folderName)
+            if (_selectedFolder.value == folderName) {
+                _selectedFolder.value = null
+            }
+            emitMessage("Removed folder \"$folderName\"")
+        }
+    }
+
+    fun openFolderDirectly(folderName: String) {
+        _currentDestination.value = MainDestination.LIBRARY
+        _libraryFilter.value = LibraryFilter.FOLDERS
+        _selectedFolder.value = folderName
+    }
+
+    // --- Google Drive Login, Direct Folder Browsing & Sync Google Folder ---
+
+    fun onDriveAccessTokenAcquired(accessToken: String, silent: Boolean = false) {
+        driveAccessToken = accessToken
+        _driveState.update {
+            it.copy(
+                isConnected = true,
+                errorMessage = null,
+                breadcrumbs = if (silent && it.breadcrumbs.isNotEmpty()) it.breadcrumbs else listOf(DriveBreadcrumb("root", "My Drive"))
+            )
+        }
+        // Flush any fast live sidecar strokes queued while offline/unauthenticated
+        if (pendingFastSyncDocIds.isNotEmpty()) {
+            val fastQueued = pendingFastSyncDocIds.toList()
+            viewModelScope.launch {
+                fastQueued.forEach { docId -> pushFastSidecarForDoc(docId) }
+            }
+        }
+        // Flush any Drive PDF binary updates queued while offline/unauthenticated
+        if (pendingDriveUploadDocIds.isNotEmpty()) {
+            val queued = pendingDriveUploadDocIds.toList()
+            viewModelScope.launch {
+                queued.forEach { docId ->
+                    uploadSavedDocumentToDrive(docId, showSuccessToast = !silent)
+                }
+            }
+        }
+        // If user clicked "Save to Google Drive" from Reader before signing in, finish it now
+        val pendingSaveDoc = pendingSaveToDriveDocId
+        if (pendingSaveDoc != null) {
+            pendingSaveToDriveDocId = null
+            saveDocumentToGoogleDriveInternal(pendingSaveDoc)
+        }
+        // If a Drive PDF is already open in Reader, start live polling & pull any newer highlights
+        val activeOpenDocId = _readerState.value.activeDocId
+        if (activeOpenDocId != null && _currentDestination.value == MainDestination.READER) {
+            startDriveLiveSyncPollingIfNeeded(activeOpenDocId)
+            viewModelScope.launch {
+                pullLatestSidecarNow(activeOpenDocId, forceCheck = true)
+                pullLatestFromDriveIfNewer(activeOpenDocId)
+            }
+        }
+        val pendingSync = pendingDriveSyncTarget
+        if (pendingSync != null) {
+            pendingDriveSyncTarget = null
+            syncGoogleDriveFolder(pendingSync.first, pendingSync.second)
+        } else if (!silent || _driveState.value.items.isEmpty()) {
+            loadDriveFolderInternal(_driveState.value.breadcrumbs.lastOrNull()?.id ?: "root")
+        }
+    }
+
+    fun saveCopyOfActiveDocument() {
+        viewModelScope.launch {
+            val docId = _readerState.value.activeDocId ?: return@launch
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            _isToolBusy.value = true
+            try {
+                val anns = repository.getAnnotationsSnapshot(docId)
+                if (doc.format == DocFormat.PDF.name && anns.isNotEmpty()) {
+                    PdfCoreEngine.saveAnnotationsIntoPdfFile(appContext, doc, anns)
+                }
+                val srcFile = File(doc.filePath)
+                if (!srcFile.exists()) {
+                    emitMessage("Document file not found.")
+                    return@launch
+                }
+                val safeTitle = doc.title.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "Document" }
+                val ext = DocFormat.entries.firstOrNull { it.name == doc.format }?.extension ?: "pdf"
+                val copyFile = withContext(Dispatchers.IO) {
+                    val dest = File(PdfCoreEngine.getLibraryDir(appContext), "${safeTitle}_copy_${System.currentTimeMillis()}.$ext")
+                    srcFile.copyTo(dest, overwrite = true)
+                    dest
+                }
+                val shareUri = androidx.core.content.FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    copyFile
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = if (ext == "pdf") "application/pdf" else "*/*"
+                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                    putExtra(Intent.EXTRA_SUBJECT, "${doc.title} (Copy)")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                appContext.startActivity(
+                    Intent.createChooser(shareIntent, "Save a copy").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } finally {
+                _isToolBusy.value = false
+            }
+        }
+    }
+
+    fun saveActiveDocumentToGoogleDrive(onRequireGoogleSignIn: () -> Unit) {
+        val docId = _readerState.value.activeDocId ?: return
+        if (driveAccessToken.isNullOrBlank()) {
+            pendingSaveToDriveDocId = docId
+            onRequireGoogleSignIn()
+        } else {
+            saveDocumentToGoogleDriveInternal(docId)
+        }
+    }
+
+    private fun saveDocumentToGoogleDriveInternal(docId: Long) {
+        viewModelScope.launch {
+            val token = driveAccessToken ?: return@launch
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            if (doc.format != DocFormat.PDF.name) {
+                emitMessage("Only PDF documents can be synced to Google Drive.")
+                return@launch
+            }
+            _isToolBusy.value = true
+            try {
+                val anns = repository.getAnnotationsSnapshot(docId)
+                if (anns.isNotEmpty()) {
+                    PdfCoreEngine.saveAnnotationsIntoPdfFile(appContext, doc, anns)
+                }
+                if (doc.driveFileId.isNotBlank()) {
+                    pushFastSidecarForDoc(docId)
+                    uploadSavedDocumentToDrive(docId, showSuccessToast = true)
+                    return@launch
+                }
+                val file = File(doc.filePath)
+                val res = GoogleDriveEngine.uploadNewPdfToGoogleDrive(token, file, doc.title)
+                res.onSuccess { (newDriveId, modTime) ->
+                    repository.updateDriveSyncMeta(docId, newDriveId, modTime, file.length())
+                    val bakedUids = anns.map { annotationSyncUid(it) }.toSet()
+                    bakedPdfMetaByDriveId[newDriveId] = modTime to bakedUids
+                    pushFastSidecarForDoc(docId)
+                    startDriveLiveSyncPollingIfNeeded(docId)
+                    _readerState.update { it.copy(driveSyncBadgeText = "Synced") }
+                    emitMessage("Saved to Google Drive — live multi-device sync enabled!")
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Could not save to Google Drive"
+                    if (msg.contains("expired", ignoreCase = true) || msg.contains("Reconnect", ignoreCase = true)) {
+                        driveAccessToken = null
+                        _driveState.update { it.copy(isConnected = false) }
+                    }
+                    emitMessage(msg)
+                }
+            } finally {
+                _isToolBusy.value = false
+            }
+        }
+    }
+
+    fun onDriveAuthFailed(message: String) {
+        _driveState.update { it.copy(isLoading = false, errorMessage = message) }
+        emitMessage(message)
+    }
+
+    fun disconnectGoogleDrive() {
+        driveAccessToken = null
+        pendingDriveSyncTarget = null
+        _driveState.value = GoogleDriveUiState()
+        emitMessage("Disconnected Google Drive")
+    }
+
+    fun openDriveFolder(folderId: String, folderName: String) {
+        _driveState.update { state ->
+            state.copy(breadcrumbs = state.breadcrumbs + DriveBreadcrumb(folderId, folderName))
+        }
+        loadDriveFolderInternal(folderId)
+    }
+
+    fun navigateDriveBreadcrumb(index: Int) {
+        val current = _driveState.value.breadcrumbs
+        if (index !in current.indices) return
+        val trimmed = current.take(index + 1)
+        _driveState.update { it.copy(breadcrumbs = trimmed) }
+        loadDriveFolderInternal(trimmed.last().id)
+    }
+
+    fun navigateDriveUp(): Boolean {
+        val current = _driveState.value.breadcrumbs
+        if (current.size <= 1) return false
+        val trimmed = current.dropLast(1)
+        _driveState.update { it.copy(breadcrumbs = trimmed) }
+        loadDriveFolderInternal(trimmed.last().id)
+        return true
+    }
+
+    fun refreshCurrentDriveFolder() {
+        val currentId = _driveState.value.breadcrumbs.lastOrNull()?.id ?: "root"
+        loadDriveFolderInternal(currentId)
+    }
+
+    private fun loadDriveFolderInternal(folderId: String) {
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            _driveState.update { it.copy(isConnected = false, isLoading = false) }
+            return
+        }
+        viewModelScope.launch {
+            _driveState.update { it.copy(isLoading = true, errorMessage = null) }
+            val result = GoogleDriveEngine.listFolderChildren(token, folderId)
+            result.onSuccess { items ->
+                _driveState.update { it.copy(items = items, isLoading = false, errorMessage = null) }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to load Google Drive"
+                if (msg.contains("expired", ignoreCase = true)) {
+                    driveAccessToken = null
+                    _driveState.update { it.copy(isConnected = false, isLoading = false, errorMessage = msg) }
+                } else {
+                    _driveState.update { it.copy(isLoading = false, errorMessage = msg) }
+                }
+            }
+        }
+    }
+
+    fun openDriveFile(item: DriveItem) {
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            emitMessage("Sign in to Google Drive first.")
+            return
+        }
+        val currentFolderName = _driveState.value.breadcrumbs.lastOrNull()?.name ?: "My Drive"
+        val localFolder = "Drive: $currentFolderName"
+        viewModelScope.launch {
+            _driveState.update { it.copy(isSyncingFolder = true, syncStatusText = "Opening ${item.name}…") }
+            try {
+                val existing = repository.findByDriveFileId(item.id)
+                    ?: repository.getAllDocumentsSnapshot().firstOrNull {
+                        it.filePath.contains("gdrive_${item.id.take(12)}_")
+                    }
+                if (existing != null && File(existing.filePath).exists()) {
+                    val syncableId = if (GoogleDriveEngine.isEditableDrivePdf(item)) item.id else existing.driveFileId
+                    if (existing.driveFileId.isBlank() && syncableId.isNotBlank()) {
+                        repository.updateDriveSyncMeta(
+                            docId = existing.id,
+                            driveFileId = syncableId,
+                            modifiedTime = existing.driveModifiedTime,
+                            fileSizeBytes = existing.fileSizeBytes
+                        )
+                    }
+                    if (syncableId.isNotBlank() && item.modifiedTime.isNotBlank()) {
+                        _driveState.update { it.copy(syncStatusText = "Checking latest Drive edits…") }
+                        pullLatestFromDriveIfNewer(existing.id, knownRemoteModifiedTime = item.modifiedTime)
+                    }
+                    openDocumentInReader(existing.id)
+                    return@launch
+                }
+                val downloaded = GoogleDriveEngine.downloadDriveItemToDocument(appContext, token, item, localFolder)
+                downloaded.onSuccess { doc ->
+                    val id = repository.insertDocument(doc)
+                    openDocumentInReader(id)
+                }.onFailure { err ->
+                    emitMessage(err.localizedMessage ?: "Could not download ${item.name}")
+                }
+            } finally {
+                _driveState.update { it.copy(isSyncingFolder = false, syncStatusText = "") }
+            }
+        }
+    }
+
+    /**
+     * Syncs an entire Google Drive folder directly into FolioPDF under "Drive: <folderName>",
+     * downloads new PDFs/documents, pulls updated versions edited on other devices,
+     * saves the Drive folder binding for 1-tap future re-syncs, and pins the folder on Home.
+     */
+    fun syncGoogleDriveFolder(folderId: String, folderName: String) {
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            pendingDriveSyncTarget = folderId to folderName
+            emitMessage("Connect Google Drive to sync \"$folderName\".")
+            return
+        }
+        val localFolderName = if (folderName.startsWith("Drive: ")) folderName else "Drive: $folderName"
+        viewModelScope.launch {
+            _driveState.update {
+                it.copy(
+                    isSyncingFolder = true,
+                    syncStatusText = "Syncing \"$folderName\" from Google Drive…"
+                )
+            }
+            try {
+                val listRes = GoogleDriveEngine.listFolderChildren(token, folderId)
+                val children = listRes.getOrElse { err ->
+                    val msg = err.localizedMessage ?: "Sync failed"
+                    if (msg.contains("expired", ignoreCase = true)) {
+                        driveAccessToken = null
+                        _driveState.update { it.copy(isConnected = false) }
+                    }
+                    emitMessage(msg)
+                    return@launch
+                }
+                val docItems = children.filter { !it.isFolder && GoogleDriveEngine.isSupportedDocument(it) }
+                val existingDocs = repository.getAllDocumentsSnapshot()
+                var addedCount = 0
+                var updatedCount = 0
+                var skippedCount = 0
+
+                docItems.forEachIndexed { idx, item ->
+                    _driveState.update {
+                        it.copy(syncStatusText = "Syncing ${idx + 1}/${docItems.size}: ${item.name}")
+                    }
+                    val existing = existingDocs.firstOrNull {
+                        (it.driveFileId.isNotBlank() && it.driveFileId == item.id) ||
+                            it.filePath.contains("gdrive_${item.id.take(12)}_")
+                    }
+                    if (existing != null && File(existing.filePath).exists()) {
+                        val syncableId = if (GoogleDriveEngine.isEditableDrivePdf(item)) item.id else existing.driveFileId
+                        if (existing.driveFileId.isBlank() && syncableId.isNotBlank()) {
+                            repository.updateDriveSyncMeta(
+                                docId = existing.id,
+                                driveFileId = syncableId,
+                                modifiedTime = existing.driveModifiedTime,
+                                fileSizeBytes = existing.fileSizeBytes
+                            )
+                        }
+                        val pulled = if (syncableId.isNotBlank() && item.modifiedTime.isNotBlank()) {
+                            pullLatestFromDriveIfNewer(existing.id, knownRemoteModifiedTime = item.modifiedTime)
+                        } else false
+                        if (pulled) updatedCount++ else skippedCount++
+                    } else {
+                        val dl = GoogleDriveEngine.downloadDriveItemToDocument(appContext, token, item, localFolderName)
+                        dl.onSuccess { doc ->
+                            repository.insertDocument(doc)
+                            addedCount++
+                        }
+                    }
+                }
+                settingsRepo.saveSyncedDriveFolder(folderId, localFolderName)
+                _libraryFilter.value = LibraryFilter.FOLDERS
+                _selectedFolder.value = localFolderName
+                val msg = when {
+                    addedCount > 0 && updatedCount > 0 -> "Synced $addedCount new & $updatedCount updated in \"$folderName\""
+                    addedCount > 0 -> "Synced $addedCount new file(s) from \"$folderName\""
+                    updatedCount > 0 -> "Updated $updatedCount file(s) with latest Drive highlights"
+                    skippedCount > 0 -> "\"$folderName\" is up to date ($skippedCount files)"
+                    else -> "\"$folderName\" synced (no PDF/Office files inside yet)"
+                }
+                emitMessage(msg)
+            } finally {
+                _driveState.update { it.copy(isSyncingFolder = false, syncStatusText = "") }
+            }
+        }
+    }
+
+    fun getSyncedDriveFolderId(localFolderName: String): String? {
+        return settings.value.syncedDriveFolders.firstNotNullOfOrNull { entry ->
+            val sep = entry.indexOf('|')
+            if (sep > 0 && entry.substring(sep + 1) == localFolderName) {
+                entry.substring(0, sep)
+            } else null
+        }
+    }
+
+    fun resyncLocalDriveFolder(localFolderName: String, onRequireGoogleSignIn: () -> Unit) {
+        val folderId = getSyncedDriveFolderId(localFolderName) ?: return
+        val cleanName = localFolderName.removePrefix("Drive: ")
+        if (driveAccessToken.isNullOrBlank()) {
+            pendingDriveSyncTarget = folderId to cleanName
+            onRequireGoogleSignIn()
+        } else {
+            syncGoogleDriveFolder(folderId, cleanName)
         }
     }
 
@@ -2634,10 +3763,18 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun removeDocumentFromRecent(doc: DocumentEntity) {
+        viewModelScope.launch {
+            repository.removeFromRecent(doc.id)
+            emitMessage("Removed \"${doc.title}\" from Recent")
+        }
+    }
+
     fun deleteDocument(doc: DocumentEntity) {
         viewModelScope.launch {
             closeReaderTab(doc.id)
             File(doc.filePath).delete()
+            PdfCoreEngine.getOriginalBackupFile(appContext, doc.id).delete()
             repository.deleteDocument(doc.id)
             emitMessage("Deleted \"${doc.title}\"")
         }
@@ -2676,8 +3813,14 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pinDocumentToHomeScreen(doc: DocumentEntity) {
-        val ok = PdfCoreEngine.pinDocumentToHomeScreen(appContext, doc)
-        emitMessage(if (ok) "Pinned \"${doc.title}\" to Home Screen!" else "Launcher does not support pinned shortcuts.")
+        viewModelScope.launch {
+            val coverBmp = _docThumbnails.value[doc.id]
+                ?: if (doc.format == DocFormat.PDF.name && !doc.isPasswordLocked) {
+                    PdfCoreEngine.renderPdfPage(File(doc.filePath), 0, targetWidthPx = 192)
+                } else null
+            val ok = PdfCoreEngine.pinDocumentToHomeScreen(appContext, doc, coverBmp)
+            emitMessage(if (ok) "Added \"${doc.title}\" desktop shortcut" else "Launcher does not support pinned shortcuts.")
+        }
     }
 
     // Settings updates

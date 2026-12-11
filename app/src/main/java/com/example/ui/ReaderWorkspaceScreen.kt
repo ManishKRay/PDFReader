@@ -1,6 +1,10 @@
 package com.example.ui
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -13,7 +17,11 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -76,6 +85,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.WbSunny
@@ -120,17 +132,28 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.audio.AudiobookState
 import com.example.audio.ReadingHighlightBox
 import com.example.data.AnnotationEntity
@@ -206,6 +229,10 @@ fun ReaderWorkspaceScreen(
     onToggleFavoriteActive: (DocumentEntity) -> Unit,
     onOpenToolSection: (ReaderToolSection) -> Unit,
     onCloseToolSection: () -> Unit,
+    onSaveEditsToPdf: () -> Unit = {},
+    onConfirmSaveEditsAndClose: () -> Unit = {},
+    onDismissSaveEditPrompt: () -> Unit = {},
+    onDiscardUnsavedEdits: () -> Unit = {},
     onSelectEditorTool: (EditorToolMode) -> Unit,
     onSelectEditorColor: (Long) -> Unit,
     onSelectStrokeWidth: (Float) -> Unit,
@@ -232,6 +259,12 @@ fun ReaderWorkspaceScreen(
     onDeleteBookmark: (Long) -> Unit,
     onFlattenPdf: () -> Unit,
     onExportHighlights: () -> Unit,
+    onExportAs: (DocumentEntity, String) -> Unit = { _, _ -> },
+    onCompressActivePdf: (DocumentEntity) -> Unit = {},
+    onCombineFiles: (List<Long>, String) -> Unit = { _, _ -> },
+    onSetPasswordActivePdf: (DocumentEntity, String) -> Unit = { _, _ -> },
+    onSaveCopy: () -> Unit = {},
+    onSaveToGoogleDrive: () -> Unit = {},
     onPrintActive: (DocumentEntity) -> Unit,
     onPdfPageTap: (Int, Float, Float) -> Unit,
     onToggleTapVocab: () -> Unit,
@@ -240,6 +273,9 @@ fun ReaderWorkspaceScreen(
     onDismissWordLookup: () -> Unit,
     onOpenVocabularyTab: () -> Unit,
     onSpeakWord: (String) -> Unit,
+    voiceSearchQuery: String = "",
+    onConsumeVoiceSearch: () -> Unit = {},
+    onLaunchVoiceSearch: () -> Unit = {},
     onBackFromReader: () -> Unit
 ) {
     val activeDoc = allDocuments.firstOrNull { it.id == readerState.activeDocId }
@@ -273,6 +309,7 @@ fun ReaderWorkspaceScreen(
         return
     }
 
+    val context = LocalContext.current
     val activeToolSection = readerState.activeToolSection
     val isAnyToolModeOpen = activeToolSection != ReaderToolSection.NONE
     var selectedAnnotationId by remember { mutableStateOf<Long?>(null) }
@@ -281,12 +318,26 @@ fun ReaderWorkspaceScreen(
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showViewSettingsSheet by remember { mutableStateOf(false) }
     var showMoreToolsSheet by remember { mutableStateOf(false) }
+    var showPagesSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var showCombineDialog by remember { mutableStateOf(false) }
+    var showSetPasswordDialog by remember { mutableStateOf(false) }
     var showFullScreenFilterBar by remember { mutableStateOf(false) }
     var showInPdfSearch by remember { mutableStateOf(false) }
     var pdfSearchQuery by remember { mutableStateOf("") }
     var pdfSearchMatchIdx by remember { mutableStateOf(0) }
+    var showGoToPageDialog by remember { mutableStateOf(false) }
     var showBookmarkDialog by remember { mutableStateOf(false) }
     var bookmarkLabel by remember { mutableStateOf("") }
+    var showTabletOutlinePanel by remember { mutableStateOf(false) }
+
+    LaunchedEffect(voiceSearchQuery) {
+        if (voiceSearchQuery.isNotBlank()) {
+            showInPdfSearch = true
+            pdfSearchQuery = voiceSearchQuery
+            onConsumeVoiceSearch()
+        }
+    }
 
     var pendingNotePlacement by remember { mutableStateOf<Pair<Int, Triple<AnnotationType, Float, Float>>?>(null) }
     var textBoxInput by remember { mutableStateOf("") }
@@ -335,6 +386,12 @@ fun ReaderWorkspaceScreen(
         } else {
             selectedAnnotationId = null
         }
+    }
+
+    BackHandler(enabled = showInPdfSearch && !isAnyToolModeOpen) {
+        showInPdfSearch = false
+        pdfSearchQuery = ""
+        pdfSearchMatchIdx = 0
     }
 
     BackHandler(enabled = isAnyToolModeOpen) {
@@ -434,12 +491,29 @@ fun ReaderWorkspaceScreen(
         PdfColorFilterMode.NONE -> MaterialTheme.colorScheme.background
     }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(canvasBackground)
     ) {
+        val isTablet = maxWidth >= 600.dp
+        val isWideTablet = maxWidth >= 840.dp
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(canvasBackground)
+        ) {
         val isReadAloudActive = audioState.sentences.isNotEmpty()
+        val selectedTextAnn = remember(annotations, selectedAnnotationId) {
+            annotations.firstOrNull { ann ->
+                ann.id == selectedAnnotationId && ann.type in setOf(
+                    AnnotationType.EDIT_TEXT.name,
+                    AnnotationType.FORM_FIELD.name,
+                    AnnotationType.TEXT_BOX.name
+                )
+            }
+        }
 
         if (!readerState.isFullScreenReader) {
             if (isAnyToolModeOpen && !isReadAloudActive) {
@@ -451,152 +525,10 @@ fun ReaderWorkspaceScreen(
                         onCloseToolSection()
                     },
                     onUndo = onUndoAnnotation,
-                    onSavePdf = onFlattenPdf
+                    onSavePdf = onSaveEditsToPdf
                 )
-            } else {
-            // Ultra-Minimalist Single-Row Icon-Only Reader Top Bar (NO PDF heading name!)
-            Surface(
-                color = if (isAmoledNight) Color(0xFF080808) else MaterialTheme.colorScheme.surface,
-                tonalElevation = 0.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Back Arrow
-                    IconButton(
-                        onClick = onBackFromReader,
-                        modifier = Modifier.size(42.dp).testTag("reader_back_button")
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back to Library",
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-
-                    VerticalDivider(
-                        modifier = Modifier
-                            .height(22.dp)
-                            .padding(horizontal = 4.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                    )
-
-                    // Minimalist Adobe-Style Read Aloud Pill Toggle Switch (🔇 -> blue 🔊)
-                    ReadAloudPillToggle(
-                        isActive = isReadAloudActive,
-                        onToggle = {
-                            if (isReadAloudActive) {
-                                onAudioStop()
-                            } else {
-                                onStartReadAloud()
-                            }
-                        },
-                        modifier = Modifier
-                            .padding(start = 4.dp)
-                            .testTag("reader_read_aloud_button")
-                    )
-
-                    Spacer(Modifier.weight(1f))
-
-                    // Tap-to-Vocabulary ON/OFF toggle (ABC): tap toggles touch-vocab ON/OFF, long-press opens Vocab Vault
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (tapVocabEffective) Color(0xFF10B981) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        border = if (tapVocabEffective) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .size(width = 40.dp, height = 34.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .combinedClickable(
-                                onClick = onToggleTapVocab,
-                                onLongClick = onOpenVocabularyTab
-                            )
-                            .testTag("reader_vocab_quick_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.Abc,
-                                contentDescription = if (tapVocabEffective) "Tap-to-Vocabulary ON (tap to disable, long-press for Vault)" else "Tap-to-Vocabulary OFF (tap to enable, long-press for Vault)",
-                                tint = if (tapVocabEffective) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-
-                    // Full Screen — vibrant indigo
-                    IconButton(
-                        onClick = onToggleFullScreenReader,
-                        modifier = Modifier.size(42.dp).testTag("reader_fullscreen_button")
-                    ) {
-                        Icon(
-                            Icons.Default.Fullscreen,
-                            contentDescription = "Full Screen",
-                            tint = Color(0xFF6366F1)
-                        )
-                    }
-
-                    // Translate PDF in-place — vibrant sky blue
-                    IconButton(
-                        onClick = onToggleWholeViewTranslation,
-                        modifier = Modifier.size(42.dp).testTag("reader_whole_translate_button")
-                    ) {
-                        Icon(
-                            Icons.Default.Translate,
-                            contentDescription = "Translate PDF",
-                            tint = if (readerState.isWholeViewTranslated) Color(0xFF38BDF8) else Color(0xFF0EA5E9)
-                        )
-                    }
-
-                    // View & Kindle Settings — vibrant amber
-                    IconButton(
-                        onClick = { showViewSettingsSheet = true },
-                        modifier = Modifier.size(42.dp).testTag("reader_view_settings_button")
-                    ) {
-                        Icon(
-                            Icons.Default.AutoStories,
-                            contentDescription = "View & Kindle settings",
-                            tint = Color(0xFFF59E0B)
-                        )
-                    }
-
-                    // Search inside PDF — vibrant violet
-                    IconButton(
-                        onClick = {
-                            showInPdfSearch = !showInPdfSearch
-                            if (!showInPdfSearch) {
-                                pdfSearchQuery = ""
-                                pdfSearchMatchIdx = 0
-                            }
-                        },
-                        modifier = Modifier.size(42.dp).testTag("reader_search_button")
-                    ) {
-                        Icon(
-                            Icons.Default.Search,
-                            contentDescription = "Search in PDF",
-                            tint = if (showInPdfSearch) Color(0xFF38BDF8) else Color(0xFF8B5CF6)
-                        )
-                    }
-
-                    // More Document Options (⋮) — vibrant rose
-                    IconButton(
-                        onClick = { showOptionsSheet = true },
-                        modifier = Modifier.size(40.dp).testTag("reader_options_sheet_button")
-                    ) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            contentDescription = "More options",
-                            tint = Color(0xFFEC4899)
-                        )
-                    }
-                }
-            }
-            }
-
-            // Minimalist In-PDF Search Bar (when 🔍 is tapped)
-            if (showInPdfSearch) {
+            } else if (showInPdfSearch) {
+                // Adobe-Style Clean Full-Width In-PDF Search Top Bar (← | Find in document | Mic / Clear / < >)
                 val searchMatches = remember(pdfSearchQuery, activeDoc.extractedTextCache, readerState.currentPageText, activeDoc.currentPage) {
                     findMatchingPdfPages(
                         query = pdfSearchQuery,
@@ -604,6 +536,13 @@ fun ReaderWorkspaceScreen(
                         currentPageText = readerState.currentPageText,
                         currentPageIndex = activeDoc.currentPage
                     )
+                }
+                val searchFocusRequester = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    try {
+                        searchFocusRequester.requestFocus()
+                    } catch (_: Exception) {
+                    }
                 }
                 LaunchedEffect(searchMatches) {
                     if (searchMatches.isNotEmpty()) {
@@ -614,64 +553,287 @@ fun ReaderWorkspaceScreen(
                     }
                 }
                 Surface(
-                    color = if (isAmoledNight) Color(0xFF101012) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    color = if (isAmoledNight) Color(0xFF0A0A0C) else MaterialTheme.colorScheme.surface,
+                    tonalElevation = 0.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    showInPdfSearch = false
+                                    pdfSearchQuery = ""
+                                    pdfSearchMatchIdx = 0
+                                },
+                                modifier = Modifier.size(44.dp).testTag("reader_search_back_button")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Close search",
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 6.dp)
+                            ) {
+                                BasicTextField(
+                                    value = pdfSearchQuery,
+                                    onValueChange = { pdfSearchQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.titleMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            if (searchMatches.isNotEmpty()) {
+                                                val next = (pdfSearchMatchIdx + 1) % searchMatches.size
+                                                pdfSearchMatchIdx = next
+                                                jumpToPage(searchMatches[next])
+                                            }
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(searchFocusRequester)
+                                        .testTag("reader_search_input"),
+                                    decorationBox = { inner ->
+                                        Box(modifier = Modifier.padding(vertical = 6.dp)) {
+                                            if (pdfSearchQuery.isEmpty()) {
+                                                Text(
+                                                    text = "Find in document",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                    thickness = 1.dp
+                                )
+                            }
+                            if (pdfSearchQuery.isBlank()) {
+                                IconButton(
+                                    onClick = onLaunchVoiceSearch,
+                                    modifier = Modifier.size(44.dp).testTag("reader_search_mic_button")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Mic,
+                                        contentDescription = "Voice search",
+                                        tint = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = if (searchMatches.isEmpty()) "0/0" else "${pdfSearchMatchIdx + 1}/${searchMatches.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                                IconButton(
+                                    enabled = searchMatches.isNotEmpty(),
+                                    onClick = {
+                                        val prev = if (pdfSearchMatchIdx - 1 < 0) searchMatches.lastIndex else pdfSearchMatchIdx - 1
+                                        pdfSearchMatchIdx = prev
+                                        jumpToPage(searchMatches[prev])
+                                    },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Default.ChevronLeft, contentDescription = "Previous match")
+                                }
+                                IconButton(
+                                    enabled = searchMatches.isNotEmpty(),
+                                    onClick = {
+                                        val next = (pdfSearchMatchIdx + 1) % searchMatches.size
+                                        pdfSearchMatchIdx = next
+                                        jumpToPage(searchMatches[next])
+                                    },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Default.ChevronRight, contentDescription = "Next match")
+                                }
+                                IconButton(
+                                    onClick = {
+                                        pdfSearchQuery = ""
+                                        pdfSearchMatchIdx = 0
+                                    },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    }
+                }
+            } else {
+                // Clean Reader Top Bar (iPad Adobe layout shows compact title + page badge on tablets)
+                Surface(
+                    color = if (isAmoledNight) Color(0xFF080808) else MaterialTheme.colorScheme.surface,
+                    tonalElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedTextField(
-                            value = pdfSearchQuery,
-                            onValueChange = { pdfSearchQuery = it },
-                            placeholder = { Text("Search in PDF…", maxLines = 1) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("reader_search_input")
-                        )
-                        if (pdfSearchQuery.isNotBlank()) {
-                            Text(
-                                text = if (searchMatches.isEmpty()) "0/0" else "${pdfSearchMatchIdx + 1}/${searchMatches.size}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                        // Back Arrow
+                        IconButton(
+                            onClick = onBackFromReader,
+                            modifier = Modifier.size(42.dp).testTag("reader_back_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Library",
+                                tint = MaterialTheme.colorScheme.onSurface
                             )
-                            IconButton(
-                                enabled = searchMatches.isNotEmpty(),
-                                onClick = {
-                                    val prev = if (pdfSearchMatchIdx - 1 < 0) searchMatches.lastIndex else pdfSearchMatchIdx - 1
-                                    pdfSearchMatchIdx = prev
-                                    jumpToPage(searchMatches[prev])
-                                },
-                                modifier = Modifier.size(34.dp)
+                        }
+
+                        VerticalDivider(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .padding(horizontal = 4.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        )
+
+                        // Minimalist Adobe-Style Read Aloud Pill Toggle Switch
+                        ReadAloudPillToggle(
+                            isActive = isReadAloudActive,
+                            onToggle = {
+                                if (isReadAloudActive) {
+                                    onAudioStop()
+                                } else {
+                                    onStartReadAloud()
+                                }
+                            },
+                            modifier = Modifier
+                                .padding(start = 4.dp)
+                                .testTag("reader_read_aloud_button")
+                        )
+
+                        if (isTablet) {
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = activeDoc.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                onClick = { showGoToPageDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.padding(horizontal = 8.dp)
                             ) {
-                                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match")
+                                Text(
+                                    text = "${activeDoc.currentPage + 1} / ${activeDoc.pageCount}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
                             }
-                            IconButton(
-                                enabled = searchMatches.isNotEmpty(),
-                                onClick = {
-                                    val next = (pdfSearchMatchIdx + 1) % searchMatches.size
-                                    pdfSearchMatchIdx = next
-                                    jumpToPage(searchMatches[next])
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match")
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
+
+                        // Tap-to-Vocabulary ON/OFF toggle (ABC)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (tapVocabEffective) Color(0xFF10B981) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = if (tapVocabEffective) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .size(width = 40.dp, height = 34.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .combinedClickable(
+                                    onClick = onToggleTapVocab,
+                                    onLongClick = onOpenVocabularyTab
+                                )
+                                .testTag("reader_vocab_quick_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Default.Abc,
+                                    contentDescription = if (tapVocabEffective) "Tap-to-Vocabulary ON" else "Tap-to-Vocabulary OFF",
+                                    tint = if (tapVocabEffective) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                         }
+
+                        // Full Screen
                         IconButton(
-                            onClick = {
-                                showInPdfSearch = false
-                                pdfSearchQuery = ""
-                                pdfSearchMatchIdx = 0
-                            },
-                            modifier = Modifier.size(34.dp)
+                            onClick = onToggleFullScreenReader,
+                            modifier = Modifier.size(42.dp).testTag("reader_fullscreen_button")
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Close search")
+                            Icon(
+                                Icons.Default.Fullscreen,
+                                contentDescription = "Full Screen",
+                                tint = Color(0xFF6366F1)
+                            )
+                        }
+
+                        // Translate PDF in-place
+                        IconButton(
+                            onClick = onToggleWholeViewTranslation,
+                            modifier = Modifier.size(42.dp).testTag("reader_whole_translate_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Translate,
+                                contentDescription = "Translate PDF",
+                                tint = if (readerState.isWholeViewTranslated) Color(0xFF38BDF8) else Color(0xFF0EA5E9)
+                            )
+                        }
+
+                        // View & Kindle Settings
+                        IconButton(
+                            onClick = { showViewSettingsSheet = true },
+                            modifier = Modifier.size(42.dp).testTag("reader_view_settings_button")
+                        ) {
+                            Icon(
+                                Icons.Default.AutoStories,
+                                contentDescription = "View & Kindle settings",
+                                tint = Color(0xFFF59E0B)
+                            )
+                        }
+
+                        // Search inside PDF
+                        IconButton(
+                            onClick = { showInPdfSearch = true },
+                            modifier = Modifier.size(42.dp).testTag("reader_search_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = "Search in PDF",
+                                tint = Color(0xFF8B5CF6)
+                            )
+                        }
+
+                        // More Document Options
+                        IconButton(
+                            onClick = { showOptionsSheet = true },
+                            modifier = Modifier.size(40.dp).testTag("reader_options_sheet_button")
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "More options",
+                                tint = Color(0xFFEC4899)
+                            )
                         }
                     }
                 }
@@ -737,13 +899,77 @@ fun ReaderWorkspaceScreen(
             }
         }
 
-        // 3. Main Document Viewport (Single Window or Dual-PDF Split Window)
-        Box(
+        if (readerState.isSavingPdfChanges) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Saving changes into PDF…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+
+        // 3. Main Document Workspace (Adobe iPad-style left vertical tool rail + centered PDF + optional Pages panel on tablets)
+        val showTabletSideRail = isTablet && !readerState.isFullScreenReader && !isReadAloudActive
+        Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .background(canvasBackground)
         ) {
+            if (showTabletSideRail) {
+                TabletReaderLeftToolRail(
+                    activeToolSection = activeToolSection,
+                    activeTool = readerState.activeTool,
+                    activeColorArgb = readerState.activeColorArgb,
+                    activeStrokeWidth = readerState.activeStrokeWidth,
+                    snapToShapeEnabled = readerState.snapToShapeEnabled,
+                    isRecordingVoice = readerState.isRecordingVoiceNote,
+                    isAmoledNight = isAmoledNight,
+                    showOutlineToggle = isWideTablet && activeDoc.pageCount > 1,
+                    isOutlinePanelOpen = showTabletOutlinePanel,
+                    onToggleOutlinePanel = { showTabletOutlinePanel = !showTabletOutlinePanel },
+                    onOpenToolSection = onOpenToolSection,
+                    onOpenMoreTools = { showMoreToolsSheet = true },
+                    onSelectEditorTool = onSelectEditorTool,
+                    onSelectEditorColor = onSelectEditorColor,
+                    onSelectStrokeWidth = onSelectStrokeWidth,
+                    onToggleSnapToShape = onToggleSnapToShape,
+                    onAddSignatureClick = {
+                        pendingSignaturePos = Triple(activeDoc.currentPage, 0.5f, 0.65f)
+                    },
+                    onAddInitialsClick = {
+                        onCreateInlineTextEditAt(activeDoc.currentPage, 0.36f, 0.62f, AnnotationType.FORM_FIELD) { newId ->
+                            selectedAnnotationId = newId
+                        }
+                    },
+                    onToggleVoiceComment = onToggleVoiceRecord,
+                    onSelectAddText = {
+                        selectedAnnotationId = null
+                        onSelectEditorTool(EditorToolMode.EDIT_TEXT)
+                    },
+                    onSelectAddImage = {
+                        selectedAnnotationId = null
+                        onSelectEditorTool(EditorToolMode.IMAGE)
+                        onInsertImageAt(activeDoc.currentPage, 0.5f, 0.45f)
+                    }
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(canvasBackground)
+            ) {
             val primaryPaneContent: @Composable (Modifier) -> Unit = { paneModifier ->
                 Box(modifier = paneModifier) {
                     if (readerState.isWholeViewTranslated && !isPdfDocument) {
@@ -869,12 +1095,13 @@ fun ReaderWorkspaceScreen(
                                 LazyColumn(
                                     state = verticalListState,
                                     userScrollEnabled = canScrollPages,
+                                    horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier.fillMaxSize(),
                                     contentPadding = PaddingValues(
-                                        horizontal = if (readerState.isFullScreenReader) 0.dp else 8.dp,
-                                        vertical = if (readerState.isFullScreenReader) 4.dp else 8.dp
+                                        horizontal = if (isTablet && !readerState.isFullScreenReader) 20.dp else 0.dp,
+                                        vertical = 0.dp
                                     ),
-                                    verticalArrangement = Arrangement.spacedBy(if (readerState.isFullScreenReader) 4.dp else 10.dp)
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     items(activeDoc.pageCount.coerceAtLeast(1), key = { "${activeDoc.id}_$it" }) { pageIdx ->
                                         LaunchedEffect(activeDoc.id, pageIdx) {
@@ -994,7 +1221,7 @@ fun ReaderWorkspaceScreen(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .verticalScroll(rememberScrollState(), enabled = canScrollPages)
-                                            .padding(if (readerState.isFullScreenReader) 0.dp else 8.dp),
+                                            .padding(horizontal = if (isTablet && !readerState.isFullScreenReader) 20.dp else 0.dp, vertical = 4.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         PdfPageCanvasItem(
@@ -1196,7 +1423,7 @@ fun ReaderWorkspaceScreen(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .verticalScroll(pageScrollState, enabled = canScrollPages)
-                                        .padding(if (readerState.isFullScreenReader) 0.dp else 8.dp),
+                                        .padding(horizontal = if (isTablet && !readerState.isFullScreenReader) 20.dp else 0.dp, vertical = 4.dp),
                                     contentAlignment = Alignment.TopCenter
                                 ) {
                                     PdfPageCanvasItem(
@@ -1262,25 +1489,28 @@ fun ReaderWorkspaceScreen(
 
             primaryPaneContent(Modifier.fillMaxSize())
 
-            // Adobe-Style Floating Right-Edge Page Number Pill (tap to open bookmarks/page jump)
-            if (activeDoc.pageCount > 1) {
-                Surface(
-                    onClick = { showTocBookmarksSheet = true },
-                    shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
-                    color = if (isAmoledNight) Color(0xDD1A1916) else Color(0xDD1E1E24),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            // Adobe-Style Draggable Right-Edge Page Scrollbar Pill (drag vertically to scrub pages, tap to open "Go to page" dialog)
+            if (activeDoc.pageCount > 1 && !(isWideTablet && showTabletOutlinePanel && showTabletSideRail)) {
+                DraggableRightEdgePageThumb(
+                    currentPage = activeDoc.currentPage,
+                    pageCount = activeDoc.pageCount,
+                    isAmoledNight = isAmoledNight,
+                    onScrubToPage = { targetIdx ->
+                        val clamped = targetIdx.coerceIn(0, (activeDoc.pageCount - 1).coerceAtLeast(0))
+                        onGoToPage(clamped)
+                        coroutineScope.launch {
+                            if (effectiveScrollMode == PdfScrollMode.VERTICAL_CONTINUOUS) {
+                                verticalListState.scrollToItem(clamped)
+                            } else if (effectiveScrollMode == PdfScrollMode.HORIZONTAL_SWIPE) {
+                                pagerState.scrollToPage(clamped)
+                            }
+                        }
+                    },
+                    onTapPill = { showGoToPageDialog = true },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .testTag("floating_page_number_pill")
-                ) {
-                    Text(
-                        text = "${activeDoc.currentPage + 1}",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        modifier = Modifier.padding(start = 14.dp, end = 10.dp, top = 7.dp, bottom = 7.dp)
-                    )
-                }
+                        .fillMaxHeight()
+                )
             }
 
             // Minimalist Icon-Only Full-Screen Floating Pill
@@ -1496,11 +1726,30 @@ fun ReaderWorkspaceScreen(
                         .padding(14.dp)
                 )
             }
+            }
+
+            // Wide-tablet docked Pages & Bookmarks Navigator Panel (Adobe Acrobat iPad style)
+            if (isWideTablet && showTabletOutlinePanel && showTabletSideRail) {
+                val tocItems = remember(activeDoc.tocJson) { parseTocJson(activeDoc.tocJson) }
+                TabletPagesOutlineSidePanel(
+                    pageCount = activeDoc.pageCount,
+                    currentPage = activeDoc.currentPage,
+                    tocItems = tocItems,
+                    bookmarks = bookmarks,
+                    onJumpToPage = jumpToPage,
+                    onAddBookmarkClick = {
+                        bookmarkLabel = "Page ${activeDoc.currentPage + 1}"
+                        showBookmarkDialog = true
+                    },
+                    onDeleteBookmark = onDeleteBookmark,
+                    onClose = { showTabletOutlinePanel = false }
+                )
+            }
         }
 
         if (!readerState.isFullScreenReader) {
             if (isReadAloudActive) {
-                // Minimalist Adobe-Style Dark Read Aloud Bottom Mini-Bar (matches screenshots 4 & 5!)
+                // Minimalist Adobe-Style Read Aloud Bottom Mini-Bar
                 MinimalistReadAloudBottomBar(
                     audioState = audioState,
                     onExpandPlayer = onOpenAudiobookSheet,
@@ -1509,6 +1758,28 @@ fun ReaderWorkspaceScreen(
                     onNextSentence = onAudioNextSentence,
                     onSpeedChange = onAudioSpeedChange
                 )
+            } else if (isTablet) {
+                // On tablets, tools live in the Adobe iPad-style left vertical rail.
+                // Show contextual inline text formatting bar at the bottom ONLY when editing an inline text block!
+                if (activeToolSection == ReaderToolSection.EDIT_PDF && selectedTextAnn != null) {
+                    EditPdfModeBottomBar(
+                        activeTool = readerState.activeTool,
+                        selectedTextAnnotation = selectedTextAnn,
+                        downloadedFontIds = downloadedFontIds,
+                        downloadingFontId = downloadingFontId,
+                        onDownloadFont = onDownloadFont,
+                        onSelectAddText = {
+                            selectedAnnotationId = null
+                            onSelectEditorTool(EditorToolMode.EDIT_TEXT)
+                        },
+                        onSelectAddImage = {
+                            selectedAnnotationId = null
+                            onSelectEditorTool(EditorToolMode.IMAGE)
+                            onInsertImageAt(activeDoc.currentPage, 0.5f, 0.45f)
+                        },
+                        onUpdateSelectedAnnotation = onUpdateAnnotation
+                    )
+                }
             } else if (isAnyToolModeOpen) {
                 when (activeToolSection) {
                     ReaderToolSection.HIGHLIGHT -> HighlightModeBottomBar(
@@ -1549,39 +1820,28 @@ fun ReaderWorkspaceScreen(
                         onToggleVoiceComment = onToggleVoiceRecord
                     )
 
-                    ReaderToolSection.EDIT_PDF -> {
-                        val selectedTextAnn = remember(annotations, selectedAnnotationId) {
-                            annotations.firstOrNull { ann ->
-                                ann.id == selectedAnnotationId && ann.type in setOf(
-                                    AnnotationType.EDIT_TEXT.name,
-                                    AnnotationType.FORM_FIELD.name,
-                                    AnnotationType.TEXT_BOX.name
-                                )
-                            }
-                        }
-                        EditPdfModeBottomBar(
-                            activeTool = readerState.activeTool,
-                            selectedTextAnnotation = selectedTextAnn,
-                            downloadedFontIds = downloadedFontIds,
-                            downloadingFontId = downloadingFontId,
-                            onDownloadFont = onDownloadFont,
-                            onSelectAddText = {
-                                selectedAnnotationId = null
-                                onSelectEditorTool(EditorToolMode.EDIT_TEXT)
-                            },
-                            onSelectAddImage = {
-                                selectedAnnotationId = null
-                                onSelectEditorTool(EditorToolMode.IMAGE)
-                                onInsertImageAt(activeDoc.currentPage, 0.5f, 0.45f)
-                            },
-                            onUpdateSelectedAnnotation = onUpdateAnnotation
-                        )
-                    }
+                    ReaderToolSection.EDIT_PDF -> EditPdfModeBottomBar(
+                        activeTool = readerState.activeTool,
+                        selectedTextAnnotation = selectedTextAnn,
+                        downloadedFontIds = downloadedFontIds,
+                        downloadingFontId = downloadingFontId,
+                        onDownloadFont = onDownloadFont,
+                        onSelectAddText = {
+                            selectedAnnotationId = null
+                            onSelectEditorTool(EditorToolMode.EDIT_TEXT)
+                        },
+                        onSelectAddImage = {
+                            selectedAnnotationId = null
+                            onSelectEditorTool(EditorToolMode.IMAGE)
+                            onInsertImageAt(activeDoc.currentPage, 0.5f, 0.45f)
+                        },
+                        onUpdateSelectedAnnotation = onUpdateAnnotation
+                    )
 
                     ReaderToolSection.NONE -> Unit
                 }
             } else {
-                // Vibrant Colorful Compact Reader Bottom Action Toolbar (Each button opens ONLY its own dedicated separate mode!)
+                // Phone Compact Reader Bottom Action Toolbar (Each button opens ONLY its own dedicated separate mode!)
                 Surface(
                     color = if (isAmoledNight) Color(0xFF080808) else MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, if (isAmoledNight) Color(0xFF1F1D1A) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
@@ -1640,6 +1900,59 @@ fun ReaderWorkspaceScreen(
                 }
             }
         }
+        }
+    }
+
+    // Solid-themed Save Changes Prompt when exiting Edit PDF / Draw / Fill & Sign / Comment with unsaved changes
+    if (readerState.showSaveEditPrompt) {
+        AlertDialog(
+            onDismissRequest = onDismissSaveEditPrompt,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 0.dp,
+            title = {
+                Text(
+                    "Save changes to PDF?",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    "Do you want to save your edits into \"${activeDoc.title}\" before closing?",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        selectedAnnotationId = null
+                        onConfirmSaveEditsAndClose()
+                    },
+                    modifier = Modifier.testTag("save_edits_confirm_button")
+                ) {
+                    Text("Save to PDF")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = onDismissSaveEditPrompt,
+                        modifier = Modifier.testTag("save_edits_cancel_button")
+                    ) {
+                        Text("Cancel")
+                    }
+                    TextButton(
+                        onClick = {
+                            selectedAnnotationId = null
+                            onDiscardUnsavedEdits()
+                        },
+                        modifier = Modifier.testTag("save_edits_discard_button")
+                    ) {
+                        Text("Discard", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        )
     }
 
     // Adobe-Inspired View Settings Sheet (Continuous, Single, Horizontal, Book, Reflow, Original / Sepia / AMOLED)
@@ -1661,15 +1974,29 @@ fun ReaderWorkspaceScreen(
         )
     }
 
+    if (showGoToPageDialog) {
+        GoToPageNumberDialog(
+            currentPage = activeDoc.currentPage + 1,
+            totalPages = activeDoc.pageCount.coerceAtLeast(1),
+            onDismiss = { showGoToPageDialog = false },
+            onConfirmPage = { oneBasedPage ->
+                showGoToPageDialog = false
+                jumpToPage((oneBasedPage - 1).coerceIn(0, (activeDoc.pageCount - 1).coerceAtLeast(0)))
+            }
+        )
+    }
+
     // Adobe-Inspired Document Options Bottom Sheet (⋮)
     if (showOptionsSheet) {
         ReaderOptionsBottomSheet(
             doc = activeDoc,
             annotationsCount = annotations.size,
             isAutoScrolling = readerState.isAutoScrolling,
+            driveSyncBadgeText = readerState.driveSyncBadgeText,
             onToggleFavorite = { onToggleFavoriteActive(activeDoc) },
             onPrint = { onPrintActive(activeDoc) },
             onOpenViewSettings = { showViewSettingsSheet = true },
+            onOpenPages = { showPagesSheet = true },
             onToggleFullScreen = onToggleFullScreenReader,
             onOpenVocabulary = onOpenVocabularyTab,
             onOpenBookmarks = { showTocBookmarksSheet = true },
@@ -1679,6 +2006,33 @@ fun ReaderWorkspaceScreen(
                 showBookmarkDialog = true
             },
             onOpenEditPdf = { onOpenToolSection(ReaderToolSection.EDIT_PDF) },
+            onOpenExportAs = { showExportSheet = true },
+            onCompressPdf = { onCompressActivePdf(activeDoc) },
+            onCombineFiles = { showCombineDialog = true },
+            onSetPassword = { showSetPasswordDialog = true },
+            onSetAsDefaultViewer = {
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Intent(
+                        Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                } else {
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                }
+                runCatching { context.startActivity(intent) }.onFailure {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                }
+            },
             onOpenNewWindow = onOpenNewWindow,
             onTranslateWholePdf = onToggleWholeViewTranslation,
             onToggleAutoScroll = onToggleAutoScroll,
@@ -1688,7 +2042,48 @@ fun ReaderWorkspaceScreen(
             onAskAi = onOpenAiSheet,
             onCreateStudyGuide = onRunAiStudyGuide,
             onGeneratePodcast = onRunAiPodcast,
+            onSaveCopy = onSaveCopy,
+            onSaveToGoogleDrive = onSaveToGoogleDrive,
             onDismiss = { showOptionsSheet = false }
+        )
+    }
+
+    if (showPagesSheet) {
+        ReaderPagesGridSheet(
+            totalPages = activeDoc.pageCount.coerceAtLeast(1),
+            currentPage = activeDoc.currentPage,
+            pageBitmaps = readerState.pageBitmaps,
+            onRequestPageBitmap = onRequestPageBitmap,
+            onSelectPage = { pageIdx -> jumpToPage(pageIdx) },
+            onOpenGoToPageDialog = { showGoToPageDialog = true },
+            onDismiss = { showPagesSheet = false }
+        )
+    }
+
+    if (showExportSheet) {
+        ReaderExportAsSheet(
+            docTitle = activeDoc.title,
+            onExportWord = { onExportAs(activeDoc, "DOCX") },
+            onExportText = { onExportAs(activeDoc, "TXT") },
+            onExportHighlights = onExportHighlights,
+            onDismiss = { showExportSheet = false }
+        )
+    }
+
+    if (showCombineDialog) {
+        ReaderCombineFilesDialog(
+            activeDoc = activeDoc,
+            allDocuments = allDocuments,
+            onConfirmCombine = onCombineFiles,
+            onDismiss = { showCombineDialog = false }
+        )
+    }
+
+    if (showSetPasswordDialog) {
+        ReaderSetPasswordDialog(
+            docTitle = activeDoc.title,
+            onConfirmPassword = { pwd -> onSetPasswordActivePdf(activeDoc, pwd) },
+            onDismiss = { showSetPasswordDialog = false }
         )
     }
 
@@ -2355,9 +2750,10 @@ private fun PdfPageCanvasItem(
 ) {
     if (bitmap == null) {
         Surface(
-            shape = RoundedCornerShape(if (isFullScreen) 0.dp else 10.dp),
+            shape = RectangleShape,
             color = if (colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT) Color(0xFF0A0A0A) else MaterialTheme.colorScheme.surface,
             modifier = Modifier
+                .widthIn(max = 860.dp)
                 .fillMaxWidth()
                 .height(420.dp)
         ) {
@@ -2371,10 +2767,15 @@ private fun PdfPageCanvasItem(
     val aspect = (bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)).coerceIn(0.45f, 1.8f)
     BoxWithConstraints(
         modifier = Modifier
+            .widthIn(max = 860.dp)
             .fillMaxWidth()
             .aspectRatio(aspect)
-            .clip(RoundedCornerShape(if (isFullScreen) 0.dp else 10.dp))
-            .graphicsLayer(scaleX = zoomScale, scaleY = zoomScale)
+            .clip(RectangleShape)
+            .graphicsLayer(
+                scaleX = zoomScale,
+                scaleY = zoomScale,
+                compositingStrategy = CompositingStrategy.Offscreen
+            )
             .then(
                 if (activeTool == EditorToolMode.NONE) {
                     Modifier.pointerInput(Unit) {
@@ -2609,3 +3010,185 @@ private fun parseTocJson(json: String): List<Pair<String, Int>> {
         emptyList()
     }
 }
+
+@Composable
+private fun DraggableRightEdgePageThumb(
+    currentPage: Int,
+    pageCount: Int,
+    isAmoledNight: Boolean,
+    onScrubToPage: (Int) -> Unit,
+    onTapPill: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val maxIdx = (pageCount - 1).coerceAtLeast(1)
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var lastScrubbedPage by remember { mutableStateOf(currentPage) }
+
+    LaunchedEffect(currentPage, isDragging) {
+        if (!isDragging) {
+            dragFraction = (currentPage.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f)
+            lastScrubbedPage = currentPage
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .width(56.dp)
+            .padding(vertical = 22.dp)
+    ) {
+        val density = LocalDensity.current
+        val pillHeightDp = 34.dp
+        val trackHeightPx = with(density) { (maxHeight - pillHeightDp).coerceAtLeast(1.dp).toPx() }
+        val activeFraction = if (isDragging) dragFraction else (currentPage.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f)
+        val thumbOffsetPx = (activeFraction * trackHeightPx).roundToInt()
+        val displayPage = if (isDragging) (dragFraction * maxIdx).roundToInt().coerceIn(0, maxIdx) + 1 else currentPage + 1
+
+        // Subtle right-edge scrollbar track while dragging
+        if (isDragging) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 4.dp)
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(
+                        if (isAmoledNight) Color(0xFF444444)
+                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+                    )
+            )
+        }
+
+        // Draggable + Tappable Adobe-Style Right-Edge Page Number Pill
+        Surface(
+            shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp, topEnd = 6.dp, bottomEnd = 6.dp),
+            color = if (isDragging) MaterialTheme.colorScheme.primary else Color(0xE81C1C1E),
+            contentColor = if (isDragging) MaterialTheme.colorScheme.onPrimary else Color.White,
+            shadowElevation = if (isDragging) 6.dp else 3.dp,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset { IntOffset(0, thumbOffsetPx) }
+                .height(pillHeightDp)
+                .clickable(onClick = onTapPill)
+                .pointerInput(pageCount, trackHeightPx) {
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            isDragging = true
+                            dragFraction = (currentPage.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f)
+                            lastScrubbedPage = currentPage
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            val nextFrac = (dragFraction + dragAmount / trackHeightPx).coerceIn(0f, 1f)
+                            dragFraction = nextFrac
+                            val targetIdx = (nextFrac * maxIdx).roundToInt().coerceIn(0, maxIdx)
+                            if (targetIdx != lastScrubbedPage) {
+                                lastScrubbedPage = targetIdx
+                                onScrubToPage(targetIdx)
+                            }
+                        }
+                    )
+                }
+                .testTag("reader_page_scrollbar_pill")
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 10.dp)
+            ) {
+                Text(
+                    text = if (isDragging) "$displayPage/$pageCount" else "$displayPage",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoToPageNumberDialog(
+    currentPage: Int,
+    totalPages: Int,
+    onDismiss: () -> Unit,
+    onConfirmPage: (Int) -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    val parsedPage = input.trim().toIntOrNull()
+    val isValid = parsedPage != null && parsedPage in 1..totalPages
+
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 0.dp,
+        title = {
+            Text(
+                text = "Go to page",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "1 - $totalPages",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(6) },
+                    placeholder = { Text("Enter page number (current: $currentPage)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (isValid && parsedPage != null) onConfirmPage(parsedPage)
+                        }
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .testTag("go_to_page_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = isValid,
+                onClick = { parsedPage?.let(onConfirmPage) },
+                shape = CircleShape,
+                modifier = Modifier.testTag("go_to_page_ok_button")
+            ) {
+                Text("OK")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = CircleShape,
+                modifier = Modifier.testTag("go_to_page_cancel_button")
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+

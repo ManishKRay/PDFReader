@@ -36,6 +36,9 @@ interface DocumentDao {
     @Query("UPDATE documents SET currentPage = :page, lastOpenedAt = :timestamp WHERE id = :docId")
     suspend fun updateProgress(docId: Long, page: Int, timestamp: Long = System.currentTimeMillis())
 
+    @Query("UPDATE documents SET lastOpenedAt = 0 WHERE id = :docId")
+    suspend fun clearFromRecent(docId: Long)
+
     @Query("UPDATE documents SET isFavorite = :favorite WHERE id = :docId")
     suspend fun setFavorite(docId: Long, favorite: Boolean)
 
@@ -47,6 +50,15 @@ interface DocumentDao {
 
     @Query("UPDATE documents SET extractedTextCache = :text WHERE id = :docId")
     suspend fun updateExtractedText(docId: Long, text: String)
+
+    @Query("SELECT * FROM documents WHERE driveFileId = :driveFileId LIMIT 1")
+    suspend fun findByDriveFileId(driveFileId: String): DocumentEntity?
+
+    @Query("UPDATE documents SET driveFileId = :driveFileId, driveModifiedTime = :modifiedTime, fileSizeBytes = :fileSizeBytes WHERE id = :docId")
+    suspend fun updateDriveSyncMeta(docId: Long, driveFileId: String, modifiedTime: String, fileSizeBytes: Long)
+
+    @Query("UPDATE documents SET driveFileId = :driveFileId, driveModifiedTime = :modifiedTime, fileSizeBytes = :fileSizeBytes, pageCount = :pageCount WHERE id = :docId")
+    suspend fun updateDrivePulledDocument(docId: Long, driveFileId: String, modifiedTime: String, fileSizeBytes: Long, pageCount: Int)
 
     @Query("DELETE FROM documents WHERE id = :docId")
     suspend fun deleteById(docId: Long)
