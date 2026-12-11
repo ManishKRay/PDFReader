@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import kotlin.math.abs
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -47,10 +49,12 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.PushPin
@@ -97,8 +101,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import com.example.data.DocFormat
 import com.example.data.DocumentEntity
+import com.example.data.LinkedGoogleAccount
 import com.example.data.UserSettings
 import com.example.engine.BlankPageTemplate
 import com.example.engine.DriveItem
@@ -129,6 +136,9 @@ fun HomeLibraryScreen(
     onImportPicker: () -> Unit,
     onPickDeviceFolder: () -> Unit,
     onConnectGoogleDrive: () -> Unit,
+    onAddGoogleAccount: () -> Unit = onConnectGoogleDrive,
+    onSwitchGoogleAccount: (String) -> Unit = {},
+    onRemoveGoogleAccount: (String) -> Unit = {},
     onDisconnectGoogleDrive: () -> Unit,
     onOpenDriveFolder: (String, String) -> Unit,
     onDriveBreadcrumbClick: (Int) -> Unit,
@@ -351,7 +361,11 @@ fun HomeLibraryScreen(
                 LibraryFilter.DRIVE -> {
                     GoogleDriveBrowserPane(
                         driveState = driveState,
+                        linkedAccounts = settings.linkedGoogleAccounts,
                         onConnect = onConnectGoogleDrive,
+                        onAddAccount = onAddGoogleAccount,
+                        onSwitchAccount = onSwitchGoogleAccount,
+                        onRemoveAccount = onRemoveGoogleAccount,
                         onDisconnect = onDisconnectGoogleDrive,
                         onOpenFolder = onOpenDriveFolder,
                         onBreadcrumbClick = onDriveBreadcrumbClick,
@@ -577,25 +591,24 @@ fun HomeLibraryScreen(
                     label = { Text("Password") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(12.dp),
+                FolioDialogConfirmButton(
+                    text = if (doc.isPasswordLocked) "Unlock" else "Encrypt",
+                    enabled = passwordInput.isNotBlank(),
                     onClick = {
                         val pw = passwordInput
                         passwordTargetDoc = null
                         if (doc.isPasswordLocked) onUnlockPassword(doc, pw) else onLockPassword(doc, pw)
                     }
-                ) {
-                    Text(if (doc.isPasswordLocked) "Unlock" else "Encrypt")
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { passwordTargetDoc = null }) { Text("Cancel") }
+                FolioDialogCancelButton(onClick = { passwordTargetDoc = null })
             }
         )
     }
@@ -611,19 +624,18 @@ fun HomeLibraryScreen(
                 )
             },
             confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(12.dp),
+                FolioDialogConfirmButton(
+                    text = "Remove",
+                    isDestructive = true,
                     onClick = {
                         folderToRemove = null
                         onRemoveFolder(targetFolder)
                     },
                     modifier = Modifier.testTag("confirm_remove_folder_button")
-                ) {
-                    Text("Remove")
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { folderToRemove = null }) { Text("Cancel") }
+                FolioDialogCancelButton(onClick = { folderToRemove = null })
             }
         )
     }
@@ -801,7 +813,11 @@ private fun FoldersDirectoryPane(
 @Composable
 private fun GoogleDriveBrowserPane(
     driveState: GoogleDriveUiState,
+    linkedAccounts: List<LinkedGoogleAccount>,
     onConnect: () -> Unit,
+    onAddAccount: () -> Unit,
+    onSwitchAccount: (String) -> Unit,
+    onRemoveAccount: (String) -> Unit,
     onDisconnect: () -> Unit,
     onOpenFolder: (String, String) -> Unit,
     onBreadcrumbClick: (Int) -> Unit,
@@ -810,6 +826,8 @@ private fun GoogleDriveBrowserPane(
     onSyncFolder: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var showAccountSwitcher by remember { mutableStateOf(false) }
+
     if (!driveState.isConnected) {
         Box(
             modifier = modifier
@@ -819,7 +837,8 @@ private fun GoogleDriveBrowserPane(
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -843,14 +862,76 @@ private fun GoogleDriveBrowserPane(
                         color = MaterialTheme.colorScheme.error
                     )
                 }
+
+                if (linkedAccounts.isNotEmpty()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Saved Google accounts (${linkedAccounts.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        linkedAccounts.forEach { acc ->
+                            Surface(
+                                onClick = { onSwitchAccount(acc.email) },
+                                shape = FolioDialogInputShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    GoogleAccountAvatarBadge(email = acc.email, name = acc.displayName)
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = acc.displayName.ifBlank { acc.email.substringBefore("@") },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = acc.email,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveAccount(acc.email) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Remove account",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Button(
-                    onClick = onConnect,
+                    onClick = if (linkedAccounts.isEmpty()) onConnect else onAddAccount,
                     shape = CircleShape,
                     modifier = Modifier.testTag("google_drive_signin_button")
                 ) {
-                    Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        if (linkedAccounts.isEmpty()) Icons.Default.Cloud else Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(Modifier.width(8.dp))
-                    Text("Sign in with Google")
+                    Text(if (linkedAccounts.isEmpty()) "Sign in with Google" else "Add another Google account")
                 }
             }
         }
@@ -858,14 +939,93 @@ private fun GoogleDriveBrowserPane(
     }
 
     val currentFolder = driveState.breadcrumbs.lastOrNull()
+    val activeEmail = driveState.activeAccountEmail
+    val activeDisplay = driveState.activeAccountName.ifBlank {
+        linkedAccounts.firstOrNull { it.email.equals(activeEmail, ignoreCase = true) }?.displayName
+            ?: activeEmail.substringBefore("@").ifBlank { "Google Account" }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
+        // Active Account Switcher Bar (supports unlimited multiple Google accounts!)
+        Surface(
+            onClick = { showAccountSwitcher = true },
+            shape = FolioDialogInputShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .testTag("drive_account_switcher_bar")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                GoogleAccountAvatarBadge(email = activeEmail, name = activeDisplay)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = activeDisplay,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (linkedAccounts.size > 1) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = "${linkedAccounts.size} accounts",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (activeEmail.isNotBlank()) {
+                        Text(
+                            text = activeEmail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onAddAccount,
+                    modifier = Modifier.size(36.dp).testTag("drive_add_another_account_btn")
+                ) {
+                    Icon(
+                        Icons.Default.PersonAdd,
+                        contentDescription = "Add Google account",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Icon(
+                    Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Switch Google account",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
         // Breadcrumbs + Refresh + Disconnect
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 4.dp)
+                .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 4.dp)
         ) {
             LazyRow(
                 verticalAlignment = Alignment.CenterVertically,
@@ -899,6 +1059,23 @@ private fun GoogleDriveBrowserPane(
             IconButton(onClick = onDisconnect, modifier = Modifier.testTag("drive_disconnect_button")) {
                 Icon(Icons.Default.CloudOff, contentDescription = "Sign out Drive")
             }
+        }
+
+        if (showAccountSwitcher) {
+            GoogleAccountSwitcherDialog(
+                accounts = linkedAccounts,
+                activeEmail = activeEmail,
+                onSwitch = { email ->
+                    showAccountSwitcher = false
+                    onSwitchAccount(email)
+                },
+                onAddAccount = {
+                    showAccountSwitcher = false
+                    onAddAccount()
+                },
+                onRemoveAccount = onRemoveAccount,
+                onDismiss = { showAccountSwitcher = false }
+            )
         }
 
         // 1-Tap Sync Current Google Drive Folder button
@@ -1450,7 +1627,7 @@ fun CreateBlankPdfDialog(
                     onValueChange = { title = it },
                     label = { Text("Document Title") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1459,7 +1636,7 @@ fun CreateBlankPdfDialog(
                     onValueChange = { pageCountStr = it.filter { c -> c.isDigit() } },
                     label = { Text("Pages (1–50)") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1479,24 +1656,22 @@ fun CreateBlankPdfDialog(
                     label = { Text("Opening Text (optional)") },
                     minLines = 2,
                     maxLines = 4,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            Button(
-                shape = RoundedCornerShape(12.dp),
+            FolioDialogConfirmButton(
+                text = "Create",
                 onClick = {
                     onCreate(title.ifBlank { "Untitled PDF" }, (pageCountStr.toIntOrNull() ?: 3).coerceIn(1, 50), template, notes)
                 }
-            ) {
-                Text("Create")
-            }
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            FolioDialogCancelButton(onClick = onDismiss)
         }
     )
 }
@@ -1506,4 +1681,160 @@ fun formatFileSize(bytes: Long): String {
     val kb = bytes / 1024.0
     if (kb < 1024) return "${kb.toInt()} KB"
     return String.format("%.1f MB", kb / 1024.0)
+}
+
+private val GoogleAvatarPalette = listOf(
+    Color(0xFF2563EB),
+    Color(0xFF059669),
+    Color(0xFFD97706),
+    Color(0xFFDC2626),
+    Color(0xFF7C3AED),
+    Color(0xFF0891B2),
+    Color(0xFFDB2777),
+    Color(0xFF4F46E5)
+)
+
+@Composable
+internal fun GoogleAccountAvatarBadge(
+    email: String,
+    name: String,
+    modifier: Modifier = Modifier
+) {
+    val labelSource = name.trim().ifBlank { email.trim() }
+    val initial = labelSource.firstOrNull()?.uppercaseChar()?.toString() ?: "G"
+    val colorIndex = if (email.isNotBlank()) abs(email.lowercase().hashCode()) % GoogleAvatarPalette.size else 0
+    val bgColor = GoogleAvatarPalette[colorIndex]
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+    ) {
+        Text(
+            text = initial,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
+        )
+    }
+}
+
+@Composable
+internal fun GoogleAccountSwitcherDialog(
+    accounts: List<LinkedGoogleAccount>,
+    activeEmail: String,
+    onSwitch: (String) -> Unit,
+    onAddAccount: () -> Unit,
+    onRemoveAccount: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    FolioAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Google Accounts (${accounts.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                if (accounts.isEmpty()) {
+                    Text(
+                        text = "No Google accounts linked yet. Tap Add Account to sign in.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    accounts.forEach { acc ->
+                        val isActive = acc.email.equals(activeEmail, ignoreCase = true)
+                        Surface(
+                            onClick = { onSwitch(acc.email) },
+                            shape = FolioDialogInputShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("switcher_account_${acc.email}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                GoogleAccountAvatarBadge(email = acc.email, name = acc.displayName)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = acc.displayName.ifBlank { acc.email.substringBefore("@") },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = acc.email,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isActive) {
+                                    Icon(
+                                        Icons.Default.CheckCircle,
+                                        contentDescription = "Active account",
+                                        tint = Color(0xFF22C55E),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                IconButton(
+                                    onClick = { onRemoveAccount(acc.email) },
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .testTag("switcher_remove_${acc.email}")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Remove ${acc.email}",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            FolioDialogConfirmButton(
+                text = "Add Account",
+                onClick = onAddAccount,
+                modifier = Modifier.testTag("switcher_add_account_button")
+            )
+        },
+        dismissButton = {
+            FolioDialogCancelButton(
+                text = "Close",
+                onClick = onDismiss
+            )
+        }
+    )
 }

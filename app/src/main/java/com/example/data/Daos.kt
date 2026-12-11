@@ -138,15 +138,3 @@ interface VocabDao {
     @Query("DELETE FROM vocab_words WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
-
-@Dao
-interface ChatDao {
-    @Query("SELECT * FROM chat_messages WHERE documentId = :docId ORDER BY createdAt ASC")
-    fun observeForDocument(docId: Long): Flow<List<ChatMessageEntity>>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insert(message: ChatMessageEntity): Long
-
-    @Query("DELETE FROM chat_messages WHERE documentId = :docId")
-    suspend fun clearForDocument(docId: Long)
-}

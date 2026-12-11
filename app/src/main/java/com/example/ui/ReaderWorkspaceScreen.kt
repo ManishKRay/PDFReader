@@ -89,8 +89,11 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FormatListNumbered
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
@@ -152,6 +155,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -186,6 +190,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONObject
+import com.example.engine.PdfCoreEngine
+
+private data class PendingSignatureTarget(
+    val pageIndex: Int,
+    val xNorm: Float,
+    val yNorm: Float,
+    val isInitials: Boolean = false
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -213,7 +226,6 @@ fun ReaderWorkspaceScreen(
     onSetPdfColorFilter: (PdfColorFilterMode) -> Unit,
     onToggleWholeViewTranslation: () -> Unit,
     onChangeWholeViewTranslationLang: (SupportedLanguage) -> Unit,
-    onTranslateAllPages: () -> Unit,
     onEnsurePageTranslated: (Int) -> Unit,
     onToggleFullScreenAmoledNight: () -> Unit,
     onToggleFullScreenReader: () -> Unit,
@@ -265,12 +277,19 @@ fun ReaderWorkspaceScreen(
     onSaveToGoogleDrive: () -> Unit = {},
     onPrintActive: (DocumentEntity) -> Unit,
     onPdfPageTap: (Int, Float, Float) -> Unit,
+    onPdfWordLongPress: (Int, Float, Float) -> Unit = { _, _, _ -> },
+    onDismissWordActionMenu: () -> Unit = {},
+    onDefineSelectedWord: () -> Unit = {},
+    onStartReadAloudFromWord: (Int?, com.example.engine.WordBoundingBox?, String?) -> Unit = { _, _, _ -> },
+    onCopyWordText: (String) -> Unit = {},
     onToggleTapVocab: () -> Unit,
     onWordTap: (String) -> Unit,
     onSaveWordLookup: () -> Unit,
     onDismissWordLookup: () -> Unit,
     onOpenVocabularyTab: () -> Unit,
     onSpeakWord: (String) -> Unit,
+    onSaveSignaturePreset: (String, Boolean) -> Unit = { _, _ -> },
+    onOpenSettingsTab: () -> Unit = {},
     voiceSearchQuery: String = "",
     onConsumeVoiceSearch: () -> Unit = {},
     onLaunchVoiceSearch: () -> Unit = {},
@@ -339,9 +358,10 @@ fun ReaderWorkspaceScreen(
     var pendingNotePlacement by remember { mutableStateOf<Pair<Int, Triple<AnnotationType, Float, Float>>?>(null) }
     var textBoxInput by remember { mutableStateOf("") }
     var pendingFoxitEdit by remember { mutableStateOf<PendingFoxitTextEdit?>(null) }
-    var pendingSignaturePos by remember { mutableStateOf<Triple<Int, Float, Float>?>(null) }
+    var pendingSignaturePos by remember { mutableStateOf<PendingSignatureTarget?>(null) }
     var pendingStampPos by remember { mutableStateOf<Triple<Int, Float, Float>?>(null) }
     var showSmartRedactDialog by remember { mutableStateOf(false) }
+    var fullScreenMenuAnchor by remember { mutableStateOf<Triple<Int, Float, Float>?>(null) }
 
     val maxPageIdx = (activeDoc.pageCount - 1).coerceAtLeast(0)
     val restoredPage = (savedScrollOffset?.first ?: activeDoc.currentPage).coerceIn(0, maxPageIdx)
@@ -359,15 +379,84 @@ fun ReaderWorkspaceScreen(
         pageCount = { activeDoc.pageCount.coerceAtLeast(1) }
     )
     val coroutineScope = rememberCoroutineScope()
-    val zoomScaleState = remember(activeDoc.id) { mutableFloatStateOf(1f) }
+    val zoomScaleState = remember(activeDoc.id) { mutableFloatStateOf(settings.defaultZoom.coerceIn(1f, 2.5f)) }
     val panOffsetXState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
     val panOffsetYState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
     var pdfViewportSize by remember { mutableStateOf(IntSize.Zero) }
     val zoomScale = zoomScaleState.floatValue
+    val latestMaxZoom by rememberUpdatedState(settings.maxZoom.coerceIn(2.5f, 6.0f))
     val resetPdfZoom: () -> Unit = {
         zoomScaleState.floatValue = 1f
         panOffsetXState.floatValue = 0f
         panOffsetYState.floatValue = 0f
+    }
+
+    val placeSavedSignaturePreset: (String, Boolean) -> Unit = { presetJson, isInitials ->
+        val obj = runCatching { JSONObject(presetJson) }.getOrNull()
+        val kind = obj?.optString("kind", "vector") ?: "vector"
+        val sigInk = readerState.activeColorArgb or 0xFF000000L
+        val targetPage = activeDoc.currentPage
+        if (kind == "typed" && obj != null) {
+            val txt = obj.optString("text", "").trim()
+            if (txt.isNotBlank()) {
+                val styleJson = PdfTextStyleMeta(
+                    fontFamily = obj.optString("font", "SERIF"),
+                    fontSizeSp = if (isInitials) 18f else 20f,
+                    isBold = obj.optBoolean("bold", false),
+                    isItalic = obj.optBoolean("italic", true),
+                    coverBackground = false
+                ).toJson()
+                val boxW = if (isInitials) 0.18f else 0.36f
+                val boxH = 0.055f
+                onAddAnnotation(
+                    AnnotationType.FORM_FIELD,
+                    (0.5f - boxW / 2f).coerceIn(0.03f, 0.94f - boxW),
+                    (0.65f - boxH / 2f).coerceIn(0.03f, 0.94f - boxH),
+                    boxW,
+                    boxH,
+                    "",
+                    txt,
+                    styleJson,
+                    targetPage,
+                    sigInk
+                )
+            }
+        } else {
+            val rawStrokes = obj?.optString("strokes", "") ?: presetJson
+            val localStrokes = PdfCoreEngine.parseNormalizedStrokes(rawStrokes)
+            if (localStrokes.isNotEmpty()) {
+                val boxW = if (isInitials) 0.16f else 0.34f
+                val boxH = if (isInitials) 0.075f else 0.12f
+                val startX = (0.5f - boxW / 2f).coerceIn(0.03f, 0.96f - boxW)
+                val startY = (0.65f - boxH / 2f).coerceIn(0.03f, 0.96f - boxH)
+                val pageStrokes = localStrokes.map { stroke ->
+                    stroke.map { (lx, ly) ->
+                        (startX + lx * boxW).coerceIn(0f, 1f) to (startY + ly * boxH).coerceIn(0f, 1f)
+                    }
+                }
+                val sw = obj?.optDouble("sw", 6.0)?.toFloat()?.coerceIn(3f, 10f) ?: 6f
+                onAddAnnotation(
+                    AnnotationType.SIGNATURE,
+                    startX,
+                    startY,
+                    boxW,
+                    boxH,
+                    PdfCoreEngine.serializeNormalizedStrokes(pageStrokes),
+                    if (isInitials) "Initials" else "Signed",
+                    "sw:$sw",
+                    targetPage,
+                    sigInk
+                )
+            }
+        }
+    }
+
+    val handlePageLongPress: (Int, Float, Float) -> Unit = { pIdx, x, y ->
+        if (readerState.isFullScreenReader && settings.cleanFullScreenMode) {
+            fullScreenMenuAnchor = Triple(pIdx, x, y)
+        } else {
+            onPdfWordLongPress(pIdx, x, y)
+        }
     }
 
     val activeColorFilterMode = when {
@@ -708,27 +797,29 @@ fun ReaderWorkspaceScreen(
                             )
                         }
 
-                        VerticalDivider(
-                            modifier = Modifier
-                                .height(22.dp)
-                                .padding(horizontal = 4.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                        )
+                        if (settings.showReadAloudButton) {
+                            VerticalDivider(
+                                modifier = Modifier
+                                    .height(22.dp)
+                                    .padding(horizontal = 4.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                            )
 
-                        // Minimalist Adobe-Style Read Aloud Pill Toggle Switch
-                        ReadAloudPillToggle(
-                            isActive = isReadAloudActive,
-                            onToggle = {
-                                if (isReadAloudActive) {
-                                    onAudioStop()
-                                } else {
-                                    onStartReadAloud()
-                                }
-                            },
-                            modifier = Modifier
-                                .padding(start = 4.dp)
-                                .testTag("reader_read_aloud_button")
-                        )
+                            // Minimalist Adobe-Style Read Aloud Pill Toggle Switch
+                            ReadAloudPillToggle(
+                                isActive = isReadAloudActive,
+                                onToggle = {
+                                    if (isReadAloudActive) {
+                                        onAudioStop()
+                                    } else {
+                                        onStartReadAloud()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .padding(start = 4.dp)
+                                    .testTag("reader_read_aloud_button")
+                            )
+                        }
 
                         if (isTablet) {
                             Spacer(Modifier.width(12.dp))
@@ -758,79 +849,85 @@ fun ReaderWorkspaceScreen(
                             Spacer(Modifier.weight(1f))
                         }
 
-                        // Tap-to-Vocabulary ON/OFF toggle (ABC)
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (tapVocabEffective) Color(0xFF10B981) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            border = if (tapVocabEffective) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier
-                                .size(width = 40.dp, height = 34.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .combinedClickable(
-                                    onClick = onToggleTapVocab,
-                                    onLongClick = onOpenVocabularyTab
-                                )
-                                .testTag("reader_vocab_quick_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
+                        // Tap-to-Vocabulary ON/OFF toggle (ABC — clean green when enabled, grey when disabled)
+                        if (settings.showVocabButton) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .combinedClickable(
+                                        onClick = onToggleTapVocab,
+                                        onLongClick = onOpenVocabularyTab
+                                    )
+                                    .testTag("reader_vocab_quick_button")
+                            ) {
                                 Icon(
                                     Icons.Default.Abc,
                                     contentDescription = if (tapVocabEffective) "Tap-to-Vocabulary ON" else "Tap-to-Vocabulary OFF",
-                                    tint = if (tapVocabEffective) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                    modifier = Modifier.size(22.dp)
+                                    tint = if (tapVocabEffective) Color(0xFF22C55E) else Color(0xFF8E9196),
+                                    modifier = Modifier.size(26.dp)
                                 )
                             }
                         }
 
                         // Full Screen
-                        IconButton(
-                            onClick = onToggleFullScreenReader,
-                            modifier = Modifier.size(42.dp).testTag("reader_fullscreen_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Fullscreen,
-                                contentDescription = "Full Screen",
-                                tint = Color(0xFF6366F1)
-                            )
+                        if (settings.showFullScreenButton) {
+                            IconButton(
+                                onClick = onToggleFullScreenReader,
+                                modifier = Modifier.size(42.dp).testTag("reader_fullscreen_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Fullscreen,
+                                    contentDescription = "Full Screen",
+                                    tint = Color(0xFF6366F1)
+                                )
+                            }
                         }
 
                         // Translate PDF in-place
-                        IconButton(
-                            onClick = onToggleWholeViewTranslation,
-                            modifier = Modifier.size(42.dp).testTag("reader_whole_translate_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Translate,
-                                contentDescription = "Translate PDF",
-                                tint = if (readerState.isWholeViewTranslated) Color(0xFF38BDF8) else Color(0xFF0EA5E9)
-                            )
+                        if (settings.showTranslateButton) {
+                            IconButton(
+                                onClick = onToggleWholeViewTranslation,
+                                modifier = Modifier.size(42.dp).testTag("reader_whole_translate_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Translate,
+                                    contentDescription = "Translate PDF",
+                                    tint = if (readerState.isWholeViewTranslated) Color(0xFF38BDF8) else Color(0xFF0EA5E9)
+                                )
+                            }
                         }
 
                         // View & Kindle Settings
-                        IconButton(
-                            onClick = { showViewSettingsSheet = true },
-                            modifier = Modifier.size(42.dp).testTag("reader_view_settings_button")
-                        ) {
-                            Icon(
-                                Icons.Default.AutoStories,
-                                contentDescription = "View & Kindle settings",
-                                tint = Color(0xFFF59E0B)
-                            )
+                        if (settings.showViewSettingsButton) {
+                            IconButton(
+                                onClick = { showViewSettingsSheet = true },
+                                modifier = Modifier.size(42.dp).testTag("reader_view_settings_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.AutoStories,
+                                    contentDescription = "View & Kindle settings",
+                                    tint = Color(0xFFF59E0B)
+                                )
+                            }
                         }
 
                         // Search inside PDF
-                        IconButton(
-                            onClick = { showInPdfSearch = true },
-                            modifier = Modifier.size(42.dp).testTag("reader_search_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Search,
-                                contentDescription = "Search in PDF",
-                                tint = Color(0xFF8B5CF6)
-                            )
+                        if (settings.showSearchButton) {
+                            IconButton(
+                                onClick = { showInPdfSearch = true },
+                                modifier = Modifier.size(42.dp).testTag("reader_search_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = "Search in PDF",
+                                    tint = Color(0xFF8B5CF6)
+                                )
+                            }
                         }
 
-                        // More Document Options
+                        // More Document Options (always visible so hidden toolbar actions remain reachable)
                         IconButton(
                             onClick = { showOptionsSheet = true },
                             modifier = Modifier.size(40.dp).testTag("reader_options_sheet_button")
@@ -849,11 +946,9 @@ fun ReaderWorkspaceScreen(
             if (isInPlacePdfTranslate) {
                 InPlaceTranslationOverlayBar(
                     activeLang = readerState.wholeViewTranslationLanguage ?: settings.language,
-                    pageCount = activeDoc.pageCount,
-                    isTranslating = readerState.isTranslatingWholeView || readerState.isTranslatingAllPages,
+                    isTranslating = readerState.isTranslatingWholeView,
                     progressLabel = readerState.translationProgressLabel,
                     onSelectLanguage = onChangeWholeViewTranslationLang,
-                    onTranslateAllPages = onTranslateAllPages,
                     onCloseOverlay = onToggleWholeViewTranslation
                 )
             }
@@ -888,20 +983,6 @@ fun ReaderWorkspaceScreen(
                         )
                     }
                 }
-            }
-        }
-
-        if (readerState.isOcrRunning) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.secondaryContainer)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("Running on-device ML Kit OCR…", style = MaterialTheme.typography.labelMedium)
             }
         }
 
@@ -950,12 +1031,19 @@ fun ReaderWorkspaceScreen(
                     onSelectStrokeWidth = onSelectStrokeWidth,
                     onToggleSnapToShape = onToggleSnapToShape,
                     onAddSignatureClick = {
-                        pendingSignaturePos = Triple(activeDoc.currentPage, 0.5f, 0.65f)
+                        pendingSignaturePos = PendingSignatureTarget(activeDoc.currentPage, 0.5f, 0.65f, isInitials = false)
                     },
                     onAddInitialsClick = {
-                        onCreateInlineTextEditAt(activeDoc.currentPage, 0.36f, 0.62f, AnnotationType.FORM_FIELD) { newId ->
-                            selectedAnnotationId = newId
-                        }
+                        pendingSignaturePos = PendingSignatureTarget(activeDoc.currentPage, 0.5f, 0.65f, isInitials = true)
+                    },
+                    savedSignatureJson = settings.savedSignatureJson,
+                    savedInitialsJson = settings.savedInitialsJson,
+                    onPlaceSavedSignature = { placeSavedSignaturePreset(settings.savedSignatureJson, false) },
+                    onPlaceSavedInitials = { placeSavedSignaturePreset(settings.savedInitialsJson, true) },
+                    onClearSavedSignature = { onSaveSignaturePreset("", false) },
+                    onClearSavedInitials = { onSaveSignaturePreset("", true) },
+                    onOpenStampPicker = {
+                        pendingStampPos = Triple(activeDoc.currentPage, 0.5f, 0.5f)
                     },
                     onToggleVoiceComment = onToggleVoiceRecord,
                     onSelectAddText = {
@@ -987,7 +1075,7 @@ fun ReaderWorkspaceScreen(
                             colorFilterMode = activeColorFilterMode,
                             nightWarmth = settings.nightWarmth,
                             onSelectLanguage = onChangeWholeViewTranslationLang,
-                            onTranslateAllPages = onTranslateAllPages,
+                            onEnsurePageTranslated = onEnsurePageTranslated,
                             onCloseTranslatedView = onToggleWholeViewTranslation,
                             onVisiblePageChanged = { idx -> onVisiblePageChanged(idx, 0) },
                             onWordTap = onWordTap
@@ -1122,7 +1210,7 @@ fun ReaderWorkspaceScreen(
                                                 val panChange = event.calculatePan()
                                                 val centroid = event.calculateCentroid(useCurrent = false)
                                                 val oldScale = zoomScaleState.floatValue
-                                                val newScale = (oldScale * zoomChange).coerceIn(1f, 4f)
+                                                val newScale = (oldScale * zoomChange).coerceIn(1f, latestMaxZoom)
 
                                                 val vw = pdfViewportSize.width.toFloat().coerceAtLeast(1f)
                                                 val vh = pdfViewportSize.height.toFloat().coerceAtLeast(1f)
@@ -1263,7 +1351,9 @@ fun ReaderWorkspaceScreen(
                                             readingHighlightBoxes = readingBoxes,
                                             isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                             selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                            showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                            onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
                                             onDoubleTapFullScreen = onDoubleTapViewport,
@@ -1285,7 +1375,7 @@ fun ReaderWorkspaceScreen(
                                                     pendingNotePlacement = pageIdx to Triple(type, x, y)
                                                 }
                                             },
-                                            onRequestSignaturePad = { x, y -> pendingSignaturePos = Triple(pageIdx, x, y) },
+                                            onRequestSignaturePad = { x, y -> pendingSignaturePos = PendingSignatureTarget(pageIdx, x, y, isInitials = false) },
                                             onRequestStampPicker = { x, y -> pendingStampPos = Triple(pageIdx, x, y) },
                                             onRequestFormFill = { x, y -> openFoxitEditAt(pageIdx, x, y, AnnotationType.FORM_FIELD) },
                                             onRequestInsertImageAt = { x, y -> onInsertImageAt(pageIdx, x, y) },
@@ -1359,7 +1449,9 @@ fun ReaderWorkspaceScreen(
                                             readingHighlightBoxes = readingBoxes,
                                             isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                             selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                            showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                            onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
                                             onDoubleTapFullScreen = onDoubleTapViewport,
@@ -1381,7 +1473,7 @@ fun ReaderWorkspaceScreen(
                                                     pendingNotePlacement = pageIdx to Triple(type, x, y)
                                                 }
                                             },
-                                            onRequestSignaturePad = { x, y -> pendingSignaturePos = Triple(pageIdx, x, y) },
+                                            onRequestSignaturePad = { x, y -> pendingSignaturePos = PendingSignatureTarget(pageIdx, x, y, isInitials = false) },
                                             onRequestStampPicker = { x, y -> pendingStampPos = Triple(pageIdx, x, y) },
                                             onRequestFormFill = { x, y -> openFoxitEditAt(pageIdx, x, y, AnnotationType.FORM_FIELD) },
                                             onRequestInsertImageAt = { x, y -> onInsertImageAt(pageIdx, x, y) },
@@ -1441,8 +1533,10 @@ fun ReaderWorkspaceScreen(
                                                     translatedBlocks = leftBlocks,
                                                     readingHighlightBoxes = if (audioState.readingDocId == activeDoc.id && audioState.readingPageIndex == leftIdx && audioState.sentences.isNotEmpty()) audioState.activeHighlightBoxes else emptyList(),
                                                     isTranslatingOverlay = isInPlacePdfTranslate && leftBlocks.isEmpty(),
-                                                    selectedWordBox = null,
+                                                    selectedWordBox = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedWordBox else null,
+                                                    showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == leftIdx,
                                                     onPageTap = { x, y -> onPdfPageTap(leftIdx, x, y) },
+                                                    onPageLongPress = { x, y -> handlePageLongPress(leftIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
                                                     onTapNextPage = { jumpToPage(activeDoc.currentPage + 2) },
                                                     onDoubleTapFullScreen = onToggleFullScreenReader,
@@ -1486,8 +1580,10 @@ fun ReaderWorkspaceScreen(
                                                     translatedBlocks = rightBlocks,
                                                     readingHighlightBoxes = if (audioState.readingDocId == activeDoc.id && audioState.readingPageIndex == rightIdx && audioState.sentences.isNotEmpty()) audioState.activeHighlightBoxes else emptyList(),
                                                     isTranslatingOverlay = isInPlacePdfTranslate && rightBlocks.isEmpty(),
-                                                    selectedWordBox = null,
+                                                    selectedWordBox = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedWordBox else null,
+                                                    showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == rightIdx,
                                                     onPageTap = { x, y -> onPdfPageTap(rightIdx, x, y) },
+                                                    onPageLongPress = { x, y -> handlePageLongPress(rightIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
                                                     onTapNextPage = { jumpToPage(activeDoc.currentPage + 2) },
                                                     onDoubleTapFullScreen = onToggleFullScreenReader,
@@ -1561,7 +1657,9 @@ fun ReaderWorkspaceScreen(
                                         readingHighlightBoxes = readingBoxes,
                                         isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                         selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                        showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                         onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                        onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                         onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                         onTapNextPage = { jumpToPage(pageIdx + 1) },
                                         onDoubleTapFullScreen = onDoubleTapViewport,
@@ -1583,7 +1681,7 @@ fun ReaderWorkspaceScreen(
                                                 pendingNotePlacement = pageIdx to Triple(type, x, y)
                                             }
                                         },
-                                        onRequestSignaturePad = { x, y -> pendingSignaturePos = Triple(pageIdx, x, y) },
+                                        onRequestSignaturePad = { x, y -> pendingSignaturePos = PendingSignatureTarget(pageIdx, x, y, isInitials = false) },
                                         onRequestStampPicker = { x, y -> pendingStampPos = Triple(pageIdx, x, y) },
                                         onRequestFormFill = { x, y -> openFoxitEditAt(pageIdx, x, y, AnnotationType.FORM_FIELD) },
                                         onRequestInsertImageAt = { x, y -> onInsertImageAt(pageIdx, x, y) },
@@ -1594,8 +1692,8 @@ fun ReaderWorkspaceScreen(
                         }
                             } // end graphicsLayer Box
 
-                            // Compact Zoom Reset Pill whenever zoomed in
-                            if (zoomScale > 1.05f) {
+                            // Compact Zoom Reset Pill — hidden when user turns off Zoom Badge, and ALWAYS hidden in Full Screen
+                            if (zoomScale > 1.05f && settings.showZoomIndicator && !readerState.isFullScreenReader) {
                                 Surface(
                                     onClick = resetPdfZoom,
                                     shape = RoundedCornerShape(18.dp),
@@ -1622,8 +1720,11 @@ fun ReaderWorkspaceScreen(
 
             primaryPaneContent(Modifier.fillMaxSize())
 
-            // Adobe-Style Draggable Right-Edge Page Scrollbar Pill (drag vertically to scrub pages, tap to open "Go to page" dialog)
-            if (activeDoc.pageCount > 1 && !(isWideTablet && showTabletOutlinePanel && showTabletSideRail)) {
+            // Adobe-Style Draggable Right-Edge Page Scrollbar Pill (hidden in Clean Full Screen Study Mode)
+            if (activeDoc.pageCount > 1 &&
+                !(isWideTablet && showTabletOutlinePanel && showTabletSideRail) &&
+                !(readerState.isFullScreenReader && settings.cleanFullScreenMode)
+            ) {
                 DraggableRightEdgePageThumb(
                     currentPage = activeDoc.currentPage,
                     pageCount = activeDoc.pageCount,
@@ -1646,8 +1747,8 @@ fun ReaderWorkspaceScreen(
                 )
             }
 
-            // Minimalist Icon-Only Full-Screen Floating Pill
-            if (readerState.isFullScreenReader) {
+            // Minimalist Icon-Only Full-Screen Floating Pill (only shown when Clean Full Screen Study Mode is OFF)
+            if (readerState.isFullScreenReader && !settings.cleanFullScreenMode) {
                 val pillInk = when (activeColorFilterMode) {
                     PdfColorFilterMode.AMOLED_NIGHT -> kindleAmoledTextColor(settings.nightWarmth)
                     PdfColorFilterMode.SEPIA -> sepiaInkColor()
@@ -1700,27 +1801,23 @@ fun ReaderWorkspaceScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (tapVocabEffective) Color(0xFF10B981) else Color.Transparent,
-                                border = if (tapVocabEffective) null else BorderStroke(1.dp, pillBorder),
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(width = 34.dp, height = 28.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .size(36.dp)
+                                    .clip(CircleShape)
                                     .combinedClickable(
                                         onClick = onToggleTapVocab,
                                         onLongClick = onOpenVocabularyTab
                                     )
                                     .testTag("fullscreen_vocabulary_button")
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Default.Abc,
-                                        contentDescription = if (tapVocabEffective) "Tap-to-Vocabulary ON" else "Tap-to-Vocabulary OFF",
-                                        tint = if (tapVocabEffective) Color.White else pillInk.copy(alpha = 0.42f),
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
+                                Icon(
+                                    Icons.Default.Abc,
+                                    contentDescription = if (tapVocabEffective) "Tap-to-Vocabulary ON" else "Tap-to-Vocabulary OFF",
+                                    tint = if (tapVocabEffective) Color(0xFF22C55E) else Color(0xFF8E9196),
+                                    modifier = Modifier.size(23.dp)
+                                )
                             }
                             IconButton(
                                 onClick = { showFullScreenFilterBar = !showFullScreenFilterBar },
@@ -1841,12 +1938,90 @@ fun ReaderWorkspaceScreen(
                 )
             }
 
+            // Floating Word Selection Action Menu (shown on long-press of any word in PDF)
+            if (readerState.showWordActionMenu && readerState.selectedWordBox != null) {
+                val selBox = readerState.selectedWordBox
+                val selPage = readerState.selectedWordPageIndex ?: activeDoc.currentPage
+                val wordCenterX = (selBox.leftNorm + selBox.rightNorm) / 2f
+                val wordCenterY = (selBox.topNorm + selBox.bottomNorm) / 2f
+                PdfWordSelectionActionMenu(
+                    selectedWord = selBox.word,
+                    onComment = {
+                        onDismissWordActionMenu()
+                        textBoxInput = ""
+                        pendingNotePlacement = selPage to Triple(AnnotationType.STICKY_NOTE, wordCenterX, wordCenterY)
+                    },
+                    onHighlight = {
+                        onAddTextMarkup(
+                            AnnotationType.HIGHLIGHT,
+                            selPage,
+                            selBox.leftNorm,
+                            wordCenterY,
+                            selBox.rightNorm,
+                            wordCenterY,
+                            true
+                        )
+                        onDismissWordActionMenu()
+                    },
+                    onUnderline = {
+                        onAddTextMarkup(
+                            AnnotationType.UNDERLINE,
+                            selPage,
+                            selBox.leftNorm,
+                            wordCenterY,
+                            selBox.rightNorm,
+                            wordCenterY,
+                            true
+                        )
+                        onDismissWordActionMenu()
+                    },
+                    onStrikethrough = {
+                        onAddTextMarkup(
+                            AnnotationType.STRIKETHROUGH,
+                            selPage,
+                            selBox.leftNorm,
+                            wordCenterY,
+                            selBox.rightNorm,
+                            wordCenterY,
+                            true
+                        )
+                        onDismissWordActionMenu()
+                    },
+                    onEditText = {
+                        onDismissWordActionMenu()
+                        onOpenToolSection(ReaderToolSection.EDIT_PDF)
+                        onCreateInlineTextEditAt(selPage, wordCenterX, wordCenterY, AnnotationType.EDIT_TEXT) { newId ->
+                            selectedAnnotationId = newId
+                        }
+                    },
+                    onCopyText = {
+                        onCopyWordText(selBox.word)
+                        onDismissWordActionMenu()
+                    },
+                    onReadAloudFromWord = {
+                        onStartReadAloudFromWord(selPage, selBox, selBox.word)
+                    },
+                    onDefine = onDefineSelectedWord,
+                    onDismiss = onDismissWordActionMenu,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(16.dp)
+                )
+            }
+
             // Clean Tap-to-Meaning Dictionary Floating Card (with navigationBarsPadding so buttons always work in Full Screen!)
             if (wordLookup != null) {
                 DictionaryPopupCard(
                     lookup = wordLookup,
                     languageLabel = settings.language.nativeLabel,
                     onSpeak = { onSpeakWord(wordLookup.word) },
+                    onReadAloudFromWord = {
+                        onStartReadAloudFromWord(
+                            readerState.selectedWordPageIndex,
+                            readerState.selectedWordBox,
+                            wordLookup.word
+                        )
+                    },
                     onSaveWord = onSaveWordLookup,
                     onOpenVocabulary = {
                         onDismissWordLookup()
@@ -1935,14 +2110,25 @@ fun ReaderWorkspaceScreen(
 
                     ReaderToolSection.FILL_SIGN -> FillSignModeBottomBar(
                         activeTool = readerState.activeTool,
+                        activeColorArgb = readerState.activeColorArgb,
+                        activeStrokeWidth = readerState.activeStrokeWidth,
+                        savedSignatureJson = settings.savedSignatureJson,
+                        savedInitialsJson = settings.savedInitialsJson,
                         onSelectTool = onSelectEditorTool,
+                        onSelectColor = onSelectEditorColor,
+                        onSelectStrokeWidth = onSelectStrokeWidth,
                         onAddSignatureClick = {
-                            pendingSignaturePos = Triple(activeDoc.currentPage, 0.5f, 0.65f)
+                            pendingSignaturePos = PendingSignatureTarget(activeDoc.currentPage, 0.5f, 0.65f, isInitials = false)
                         },
                         onAddInitialsClick = {
-                            onCreateInlineTextEditAt(activeDoc.currentPage, 0.36f, 0.62f, AnnotationType.FORM_FIELD) { newId ->
-                                selectedAnnotationId = newId
-                            }
+                            pendingSignaturePos = PendingSignatureTarget(activeDoc.currentPage, 0.5f, 0.65f, isInitials = true)
+                        },
+                        onPlaceSavedSignature = { placeSavedSignaturePreset(settings.savedSignatureJson, false) },
+                        onPlaceSavedInitials = { placeSavedSignaturePreset(settings.savedInitialsJson, true) },
+                        onClearSavedSignature = { onSaveSignaturePreset("", false) },
+                        onClearSavedInitials = { onSaveSignaturePreset("", true) },
+                        onOpenStampPicker = {
+                            pendingStampPos = Triple(activeDoc.currentPage, 0.5f, 0.5f)
                         }
                     )
 
@@ -2048,25 +2234,17 @@ fun ReaderWorkspaceScreen(
                 )
             },
             confirmButton = {
-                Button(
+                FolioDialogConfirmButton(
+                    text = "Save",
                     onClick = {
                         selectedAnnotationId = null
                         onConfirmSaveEditsAndClose()
                     },
-                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.testTag("save_edits_confirm_button")
-                ) {
-                    Text("Save to PDF")
-                }
+                )
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(
-                        onClick = onDismissSaveEditPrompt,
-                        modifier = Modifier.testTag("save_edits_cancel_button")
-                    ) {
-                        Text("Cancel")
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(
                         onClick = {
                             selectedAnnotationId = null
@@ -2074,8 +2252,13 @@ fun ReaderWorkspaceScreen(
                         },
                         modifier = Modifier.testTag("save_edits_discard_button")
                     ) {
-                        Text("Discard", color = MaterialTheme.colorScheme.error)
+                        Text("Discard", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
                     }
+                    FolioDialogCancelButton(
+                        text = "Cancel",
+                        onClick = onDismissSaveEditPrompt,
+                        modifier = Modifier.testTag("save_edits_cancel_button")
+                    )
                 }
             }
         )
@@ -2221,24 +2404,25 @@ fun ReaderWorkspaceScreen(
                 OutlinedTextField(
                     value = textBoxInput,
                     onValueChange = { textBoxInput = it },
-                    label = { Text("Comment (English / हिन्दी)") },
+                    label = { Text("Comment") },
+                    placeholder = { Text("Write a comment...", fontStyle = FontStyle.Italic) },
                     minLines = 2,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(
+                FolioDialogConfirmButton(
+                    text = "Place",
                     enabled = textBoxInput.isNotBlank(),
-                    shape = RoundedCornerShape(12.dp),
                     onClick = {
                         onAddAnnotation(type, x, y, 0.42f, 0.08f, "", textBoxInput.trim(), "", pageIdx, null)
                         pendingNotePlacement = null
                     }
-                ) { Text("Place") }
+                )
             },
-            dismissButton = { TextButton(onClick = { pendingNotePlacement = null }) { Text("Cancel") } }
+            dismissButton = { FolioDialogCancelButton(onClick = { pendingNotePlacement = null }) }
         )
     }
 
@@ -2288,17 +2472,51 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    pendingSignaturePos?.let { (pageIdx, x, y) ->
+    pendingSignaturePos?.let { target ->
         SignaturePadDialog(
-            tapX = x,
-            tapY = y,
+            tapX = target.xNorm,
+            tapY = target.yNorm,
+            isInitials = target.isInitials,
+            initialColorArgb = readerState.activeColorArgb,
             onDismiss = { pendingSignaturePos = null },
             onPickSignatureImage = {
                 pendingSignaturePos = null
-                onPickSignatureImageAt(pageIdx, x, y)
+                onPickSignatureImageAt(target.pageIndex, target.xNorm, target.yNorm)
             },
-            onSaveSignature = { strokeJson, bx, by, bw, bh, sigColor ->
-                onAddAnnotation(AnnotationType.SIGNATURE, bx, by, bw, bh, strokeJson, "Signed", "", pageIdx, sigColor)
+            onPlaceVectorSignature = { strokeJson, presetJson, bx, by, bw, bh, sigColor, strokeWidthTag ->
+                if (presetJson != null) {
+                    onSaveSignaturePreset(presetJson, target.isInitials)
+                }
+                onAddAnnotation(
+                    AnnotationType.SIGNATURE,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    strokeJson,
+                    if (target.isInitials) "Initials" else "Signed",
+                    strokeWidthTag,
+                    target.pageIndex,
+                    sigColor
+                )
+                pendingSignaturePos = null
+            },
+            onPlaceTypedSignature = { typedText, styleMetaJson, presetJson, bx, by, bw, bh, sigColor ->
+                if (presetJson != null) {
+                    onSaveSignaturePreset(presetJson, target.isInitials)
+                }
+                onAddAnnotation(
+                    AnnotationType.FORM_FIELD,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    "",
+                    typedText,
+                    styleMetaJson,
+                    target.pageIndex,
+                    sigColor
+                )
                 pendingSignaturePos = null
             }
         )
@@ -2306,10 +2524,263 @@ fun ReaderWorkspaceScreen(
 
     pendingStampPos?.let { (pageIdx, x, y) ->
         QuickStampPickerDialog(
+            initialColorArgb = readerState.activeColorArgb,
             onDismiss = { pendingStampPos = null },
-            onPickStamp = { stamp ->
-                onAddAnnotation(AnnotationType.STAMP, x, y, 0.32f, 0.07f, "", stamp, "", pageIdx, 0xFFB84A39L)
+            onPickStamp = { stamp, stampColor ->
+                onAddAnnotation(AnnotationType.STAMP, x, y, 0.34f, 0.07f, "", stamp, "", pageIdx, stampColor)
                 pendingStampPos = null
+            }
+        )
+    }
+
+    // Long-press Study Dialog in Clean Full Screen Mode (matches FolioDialogShape solid dialog box)
+    fullScreenMenuAnchor?.let { anchor ->
+        FolioAlertDialog(
+            onDismissRequest = { fullScreenMenuAnchor = null },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Study Controls")
+                    Text(
+                        text = "Page ${activeDoc.currentPage + 1} of ${activeDoc.pageCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
+                    // Zoom controls tucked cleanly inside dialog (never cluttering the reading screen)
+                    Surface(
+                        shape = FolioDialogInputShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "Zoom",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val next = (zoomScaleState.floatValue - 0.25f).coerceAtLeast(1f)
+                                        zoomScaleState.floatValue = next
+                                        if (next <= 1.01f) {
+                                            panOffsetXState.floatValue = 0f
+                                            panOffsetYState.floatValue = 0f
+                                        }
+                                    },
+                                    shape = FolioDialogInputShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text("−", fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(
+                                    onClick = resetPdfZoom,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text(
+                                        "${(zoomScale * 100f).roundToInt()}%",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        zoomScaleState.floatValue = (zoomScaleState.floatValue + 0.25f)
+                                            .coerceAtMost(settings.maxZoom.coerceIn(2.5f, 6.0f))
+                                    },
+                                    shape = FolioDialogInputShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text("+", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
+                    // Paper display filter row
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        listOf(
+                            "Original" to PdfColorFilterMode.NONE,
+                            "Sepia" to PdfColorFilterMode.SEPIA,
+                            "Night" to PdfColorFilterMode.AMOLED_NIGHT
+                        ).forEach { (lbl, mode) ->
+                            val selected = activeColorFilterMode == mode
+                            Surface(
+                                onClick = { onSetPdfColorFilter(mode) },
+                                shape = FolioDialogInputShape,
+                                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        lbl,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean Study Action Grid
+                    @Composable
+                    fun StudyActionRow(
+                        icon: ImageVector,
+                        label: String,
+                        badge: String? = null,
+                        tint: Color = MaterialTheme.colorScheme.onSurface,
+                        onClick: () -> Unit
+                    ) {
+                        Surface(
+                            onClick = onClick,
+                            shape = FolioDialogInputShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (badge != null) {
+                                    Text(
+                                        badge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tint
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.FormatListNumbered,
+                        label = "Go to page",
+                        badge = "${activeDoc.currentPage + 1}/${activeDoc.pageCount}",
+                        tint = MaterialTheme.colorScheme.primary
+                    ) {
+                        fullScreenMenuAnchor = null
+                        showGoToPageDialog = true
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.Translate,
+                        label = "Translate",
+                        badge = if (readerState.isWholeViewTranslated) "ON" else "OFF",
+                        tint = if (readerState.isWholeViewTranslated) Color(0xFF0EA5E9) else MaterialTheme.colorScheme.onSurfaceVariant
+                    ) {
+                        fullScreenMenuAnchor = null
+                        onToggleWholeViewTranslation()
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.Abc,
+                        label = "Tap-to-Vocabulary",
+                        badge = if (tapVocabEffective) "ON" else "OFF",
+                        tint = if (tapVocabEffective) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                    ) {
+                        fullScreenMenuAnchor = null
+                        onToggleTapVocab()
+                    }
+
+                    val isAudioPlayingNow = audioState.sentences.isNotEmpty()
+                    StudyActionRow(
+                        icon = if (isAudioPlayingNow) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                        label = "Read Aloud",
+                        badge = if (isAudioPlayingNow) "Active" else null,
+                        tint = Color(0xFF38BDF8)
+                    ) {
+                        fullScreenMenuAnchor = null
+                        if (isAudioPlayingNow) onOpenAudiobookSheet() else onStartReadAloud()
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.Search,
+                        label = "Search in PDF",
+                        tint = Color(0xFF8B5CF6)
+                    ) {
+                        fullScreenMenuAnchor = null
+                        showInPdfSearch = true
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.TextFields,
+                        label = "Select word here",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    ) {
+                        fullScreenMenuAnchor = null
+                        onPdfWordLongPress(anchor.first, anchor.second, anchor.third)
+                    }
+
+                    StudyActionRow(
+                        icon = Icons.Default.Settings,
+                        label = "Reader Settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    ) {
+                        fullScreenMenuAnchor = null
+                        onToggleFullScreenReader()
+                        onOpenSettingsTab()
+                    }
+                }
+            },
+            confirmButton = {
+                FolioDialogConfirmButton(
+                    text = "Exit Full Screen",
+                    onClick = {
+                        fullScreenMenuAnchor = null
+                        onToggleFullScreenReader()
+                    }
+                )
+            },
+            dismissButton = {
+                FolioDialogCancelButton(
+                    text = "Close",
+                    onClick = { fullScreenMenuAnchor = null }
+                )
             }
         )
     }
@@ -2334,18 +2805,19 @@ fun ReaderWorkspaceScreen(
                     onValueChange = { bookmarkLabel = it },
                     label = { Text("Bookmark label") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(12.dp),
+                FolioDialogConfirmButton(
+                    text = "Save",
+                    enabled = bookmarkLabel.isNotBlank(),
                     onClick = { onAddBookmark(bookmarkLabel); showBookmarkDialog = false }
-                ) { Text("Save") }
+                )
             },
-            dismissButton = { TextButton(onClick = { showBookmarkDialog = false }) { Text("Cancel") } }
+            dismissButton = { FolioDialogCancelButton(onClick = { showBookmarkDialog = false }) }
         )
     }
 
@@ -2730,11 +3202,9 @@ private data class PendingFoxitTextEdit(
 @Composable
 private fun InPlaceTranslationOverlayBar(
     activeLang: SupportedLanguage,
-    pageCount: Int,
     isTranslating: Boolean,
     progressLabel: String,
     onSelectLanguage: (SupportedLanguage) -> Unit,
-    onTranslateAllPages: () -> Unit,
     onCloseOverlay: () -> Unit
 ) {
     var showLangMenu by remember { mutableStateOf(false) }
@@ -2753,7 +3223,7 @@ private fun InPlaceTranslationOverlayBar(
                 Box {
                     AssistChip(
                         onClick = { showLangMenu = true },
-                        label = { Text("Overlay: ${activeLang.displayName}", maxLines = 1) },
+                        label = { Text("Translate: ${activeLang.displayName}", maxLines = 1) },
                         leadingIcon = { Icon(Icons.Default.Translate, null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.testTag("overlay_translate_lang_chip")
                     )
@@ -2777,15 +3247,6 @@ private fun InPlaceTranslationOverlayBar(
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                if (pageCount > 1 && !isTranslating) {
-                    TextButton(
-                        onClick = onTranslateAllPages,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.testTag("translate_all_pages_button")
-                    ) {
-                        Text("All Pages", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
                 OutlinedButton(
                     onClick = onCloseOverlay,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -2806,7 +3267,7 @@ private fun InPlaceTranslationOverlayBar(
                 CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    progressLabel.ifBlank { "Translating PDF overlay to ${activeLang.displayName}…" },
+                    progressLabel.ifBlank { "Translating to ${activeLang.displayName}…" },
                     style = MaterialTheme.typography.labelSmall
                 )
             }
@@ -2841,7 +3302,9 @@ private fun PdfPageCanvasItem(
     readingHighlightBoxes: List<ReadingHighlightBox> = emptyList(),
     isTranslatingOverlay: Boolean,
     selectedWordBox: com.example.engine.WordBoundingBox?,
+    showWordSelectionHandles: Boolean = false,
     onPageTap: (Float, Float) -> Unit,
+    onPageLongPress: (Float, Float) -> Unit = { _, _ -> },
     onTapPrevPage: () -> Unit,
     onTapNextPage: () -> Unit,
     onDoubleTapFullScreen: () -> Unit,
@@ -2888,7 +3351,7 @@ private fun PdfPageCanvasItem(
         val pageWidthDp = maxWidth
         val pageHeightDp = maxHeight
 
-        // Exact Original PDF Bitmap (uses live PointerInputScope size so full-screen word tap & tap-to-turn are always exact!)
+        // Exact Original PDF Bitmap (uses live PointerInputScope size so full-screen word tap, long-press word select & tap-to-turn are always exact!)
         Image(
             bitmap = bitmap.asImageBitmap(),
             contentDescription = "PDF page ${pageIndex + 1}",
@@ -2902,14 +3365,12 @@ private fun PdfPageCanvasItem(
                             detectTapGestures(
                                 onDoubleTap = { onDoubleTapFullScreen() },
                                 onLongPress = { offset ->
-                                    if (tapVocabEnabled) {
-                                        val w = size.width.toFloat().coerceAtLeast(1f)
-                                        val h = size.height.toFloat().coerceAtLeast(1f)
-                                        onPageTap(
-                                            (offset.x / w).coerceIn(0f, 1f),
-                                            (offset.y / h).coerceIn(0f, 1f)
-                                        )
-                                    }
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val h = size.height.toFloat().coerceAtLeast(1f)
+                                    onPageLongPress(
+                                        (offset.x / w).coerceIn(0f, 1f),
+                                        (offset.y / h).coerceIn(0f, 1f)
+                                    )
                                 },
                                 onTap = { offset ->
                                     val w = size.width.toFloat().coerceAtLeast(1f)
@@ -2922,7 +3383,7 @@ private fun PdfPageCanvasItem(
                                         } else {
                                             onTapNextPage()
                                         }
-                                    } else if (tapVocabEnabled) {
+                                    } else {
                                         onPageTap(xNorm, yNorm)
                                     }
                                 }
@@ -3044,19 +3505,41 @@ private fun PdfPageCanvasItem(
                 val t = (wb.topNorm * size.height - pad).coerceAtLeast(0f)
                 val rw = ((wb.rightNorm - wb.leftNorm) * size.width + pad * 2f).coerceAtLeast(12f)
                 val rh = ((wb.bottomNorm - wb.topNorm) * size.height + pad * 2f).coerceAtLeast(12f)
-                drawRoundRect(
-                    color = Color(0x55FDE047),
-                    topLeft = Offset(l, t),
-                    size = Size(rw, rh),
-                    cornerRadius = CornerRadius(6f, 6f)
-                )
-                drawRoundRect(
-                    color = Color(0xFFB84A39),
-                    topLeft = Offset(l, t),
-                    size = Size(rw, rh),
-                    cornerRadius = CornerRadius(6f, 6f),
-                    style = Stroke(width = 3f)
-                )
+                if (showWordSelectionHandles) {
+                    val accentBlue = Color(0xFF3898FF)
+                    drawRoundRect(
+                        color = Color(0x553898FF),
+                        topLeft = Offset(l, t),
+                        size = Size(rw, rh),
+                        cornerRadius = CornerRadius(4f, 4f)
+                    )
+                    // Left & right teardrop-like selection anchors at bottom corners
+                    val handleRadius = 9f
+                    drawCircle(
+                        color = accentBlue,
+                        radius = handleRadius,
+                        center = Offset(l, t + rh + handleRadius * 0.65f)
+                    )
+                    drawCircle(
+                        color = accentBlue,
+                        radius = handleRadius,
+                        center = Offset(l + rw, t + rh + handleRadius * 0.65f)
+                    )
+                } else {
+                    drawRoundRect(
+                        color = Color(0x55FDE047),
+                        topLeft = Offset(l, t),
+                        size = Size(rw, rh),
+                        cornerRadius = CornerRadius(6f, 6f)
+                    )
+                    drawRoundRect(
+                        color = Color(0xFFB84A39),
+                        topLeft = Offset(l, t),
+                        size = Size(rw, rh),
+                        cornerRadius = CornerRadius(6f, 6f),
+                        style = Stroke(width = 3f)
+                    )
+                }
             }
         }
 
@@ -3229,10 +3712,10 @@ private fun GoToPageNumberDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Page $currentPage of $totalPages  •  Range 1–$totalPages",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "1 - $totalPages",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
@@ -3240,7 +3723,8 @@ private fun GoToPageNumberDialog(
                     onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(6) },
                     placeholder = {
                         Text(
-                            text = "Enter page number (1–$totalPages)",
+                            text = "Enter page number",
+                            fontStyle = FontStyle.Italic,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -3256,7 +3740,7 @@ private fun GoToPageNumberDialog(
                             if (isValid && parsedPage != null) onConfirmPage(parsedPage)
                         }
                     ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(focusRequester)
@@ -3265,22 +3749,19 @@ private fun GoToPageNumberDialog(
             }
         },
         confirmButton = {
-            Button(
+            FolioDialogConfirmButton(
+                text = "OK",
                 enabled = isValid,
                 onClick = { parsedPage?.let(onConfirmPage) },
-                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.testTag("go_to_page_ok_button")
-            ) {
-                Text("Go")
-            }
+            )
         },
         dismissButton = {
-            TextButton(
+            FolioDialogCancelButton(
+                text = "Cancel",
                 onClick = onDismiss,
                 modifier = Modifier.testTag("go_to_page_cancel_button")
-            ) {
-                Text("Cancel")
-            }
+            )
         }
     )
 }

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -45,8 +46,10 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,6 +104,13 @@ fun TabletReaderLeftToolRail(
     onToggleSnapToShape: () -> Unit,
     onAddSignatureClick: () -> Unit,
     onAddInitialsClick: () -> Unit,
+    savedSignatureJson: String = "",
+    savedInitialsJson: String = "",
+    onPlaceSavedSignature: () -> Unit = {},
+    onPlaceSavedInitials: () -> Unit = {},
+    onClearSavedSignature: () -> Unit = {},
+    onClearSavedInitials: () -> Unit = {},
+    onOpenStampPicker: () -> Unit = {},
     onToggleVoiceComment: () -> Unit,
     onSelectAddText: () -> Unit,
     onSelectAddImage: () -> Unit,
@@ -264,10 +274,17 @@ fun TabletReaderLeftToolRail(
                     }
 
                     ReaderToolSection.FILL_SIGN -> {
+                        ColorCircleToggleButton(
+                            colorArgb = activeColorArgb or 0xFF000000L,
+                            expanded = openPopover == "fillsign_color",
+                            testTag = "tablet_fillsign_color_toggle",
+                            onClick = { openPopover = if (openPopover == "fillsign_color") null else "fillsign_color" }
+                        )
+                        HorizontalDivider(color = dividerColor, modifier = Modifier.padding(horizontal = 10.dp))
                         ModeIconButton(
                             icon = Icons.Default.TextFields,
                             contentDescription = "Add form text",
-                            selected = activeTool == EditorToolMode.FORM_FIELD && openPopover != "signature",
+                            selected = activeTool == EditorToolMode.FORM_FIELD && openPopover == null,
                             testTag = "tablet_fillsign_text",
                             onClick = {
                                 openPopover = null
@@ -275,23 +292,23 @@ fun TabletReaderLeftToolRail(
                             }
                         )
                         ModeIconButton(
-                            icon = Icons.Default.Close,
-                            contentDescription = "Add Cross mark",
-                            selected = activeTool == EditorToolMode.FORM_CROSS && openPopover != "signature",
-                            testTag = "tablet_fillsign_cross",
-                            onClick = {
-                                openPopover = null
-                                onSelectEditorTool(EditorToolMode.FORM_CROSS)
-                            }
-                        )
-                        ModeIconButton(
                             icon = Icons.Default.Check,
                             contentDescription = "Add Checkmark",
-                            selected = activeTool == EditorToolMode.FORM_CHECK && openPopover != "signature",
+                            selected = activeTool == EditorToolMode.FORM_CHECK && openPopover == null,
                             testTag = "tablet_fillsign_check",
                             onClick = {
                                 openPopover = null
                                 onSelectEditorTool(EditorToolMode.FORM_CHECK)
+                            }
+                        )
+                        ModeIconButton(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Add Cross mark",
+                            selected = activeTool == EditorToolMode.FORM_CROSS && openPopover == null,
+                            testTag = "tablet_fillsign_cross",
+                            onClick = {
+                                openPopover = null
+                                onSelectEditorTool(EditorToolMode.FORM_CROSS)
                             }
                         )
                         Box(
@@ -300,7 +317,7 @@ fun TabletReaderLeftToolRail(
                                 .size(42.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
-                                    if (activeTool == EditorToolMode.FORM_DOT && openPopover != "signature")
+                                    if (activeTool == EditorToolMode.FORM_DOT && openPopover == null)
                                         accent.copy(alpha = 0.22f) else Color.Transparent
                                 )
                                 .clickable {
@@ -314,15 +331,25 @@ fun TabletReaderLeftToolRail(
                                     .size(8.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (activeTool == EditorToolMode.FORM_DOT && openPopover != "signature")
+                                        if (activeTool == EditorToolMode.FORM_DOT && openPopover == null)
                                             accent else ink
                                     )
                             )
                         }
                         ModeIconButton(
+                            icon = Icons.Default.RadioButtonUnchecked,
+                            contentDescription = "Add Circle mark",
+                            selected = activeTool == EditorToolMode.FORM_OVAL_MARK && openPopover == null,
+                            testTag = "tablet_fillsign_circle",
+                            onClick = {
+                                openPopover = null
+                                onSelectEditorTool(EditorToolMode.FORM_OVAL_MARK)
+                            }
+                        )
+                        ModeIconButton(
                             icon = Icons.Default.CropSquare,
                             contentDescription = "Add Box mark",
-                            selected = activeTool == EditorToolMode.FORM_CIRCLE_MARK && openPopover != "signature",
+                            selected = activeTool == EditorToolMode.FORM_CIRCLE_MARK && openPopover == null,
                             testTag = "tablet_fillsign_box",
                             onClick = {
                                 openPopover = null
@@ -332,11 +359,32 @@ fun TabletReaderLeftToolRail(
                         ModeIconButton(
                             icon = Icons.Default.HorizontalRule,
                             contentDescription = "Add Line mark",
-                            selected = activeTool == EditorToolMode.FORM_LINE_MARK && openPopover != "signature",
+                            selected = activeTool == EditorToolMode.FORM_LINE_MARK && openPopover == null,
                             testTag = "tablet_fillsign_line",
                             onClick = {
                                 openPopover = null
                                 onSelectEditorTool(EditorToolMode.FORM_LINE_MARK)
+                            }
+                        )
+                        ModeIconButton(
+                            icon = Icons.Default.CalendarToday,
+                            contentDescription = "Insert Today's Date",
+                            selected = activeTool == EditorToolMode.FORM_DATE && openPopover == null,
+                            testTag = "tablet_fillsign_date",
+                            onClick = {
+                                openPopover = null
+                                onSelectEditorTool(EditorToolMode.FORM_DATE)
+                            }
+                        )
+                        ModeIconButton(
+                            icon = Icons.Default.Verified,
+                            contentDescription = "Add Stamp",
+                            selected = activeTool == EditorToolMode.STAMP && openPopover == null,
+                            testTag = "tablet_fillsign_stamp",
+                            onClick = {
+                                openPopover = null
+                                onSelectEditorTool(EditorToolMode.STAMP)
+                                onOpenStampPicker()
                             }
                         )
                         ModeIconButton(
@@ -444,12 +492,21 @@ fun TabletReaderLeftToolRail(
                         onClose = { openPopover = null }
                     )
 
+                    "fillsign_color" -> FillSignColorAndSizePanel(
+                        activeColorArgb = activeColorArgb,
+                        activeStrokeWidth = activeStrokeWidth,
+                        onSelectColor = onSelectEditorColor,
+                        onSelectStrokeWidth = onSelectStrokeWidth,
+                        onClose = { openPopover = null }
+                    )
+
                     "signature" -> Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        val solidInkColor = Color((activeColorArgb or 0xFF000000L).toInt())
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
@@ -465,22 +522,58 @@ fun TabletReaderLeftToolRail(
                                 Icon(Icons.Default.Close, contentDescription = "Close", tint = ink)
                             }
                         }
-                        DashedActionCard(
-                            label = "Add signature",
-                            testTag = "tablet_fillsign_add_signature_card",
-                            onClick = {
-                                openPopover = null
-                                onAddSignatureClick()
-                            }
-                        )
-                        DashedActionCard(
-                            label = "Add initials",
-                            testTag = "tablet_fillsign_add_initials_card",
-                            onClick = {
-                                openPopover = null
-                                onAddInitialsClick()
-                            }
-                        )
+                        if (savedSignatureJson.isNotBlank()) {
+                            SavedSignatureCard(
+                                label = "Tap to place saved signature",
+                                presetJson = savedSignatureJson,
+                                inkColor = solidInkColor,
+                                testTag = "tablet_fillsign_place_saved_signature",
+                                onPlace = {
+                                    openPopover = null
+                                    onPlaceSavedSignature()
+                                },
+                                onCreateNew = {
+                                    openPopover = null
+                                    onAddSignatureClick()
+                                },
+                                onDelete = onClearSavedSignature
+                            )
+                        } else {
+                            DashedActionCard(
+                                label = "Add signature",
+                                testTag = "tablet_fillsign_add_signature_card",
+                                onClick = {
+                                    openPopover = null
+                                    onAddSignatureClick()
+                                }
+                            )
+                        }
+                        if (savedInitialsJson.isNotBlank()) {
+                            SavedSignatureCard(
+                                label = "Tap to place saved initials",
+                                presetJson = savedInitialsJson,
+                                inkColor = solidInkColor,
+                                testTag = "tablet_fillsign_place_saved_initials",
+                                onPlace = {
+                                    openPopover = null
+                                    onPlaceSavedInitials()
+                                },
+                                onCreateNew = {
+                                    openPopover = null
+                                    onAddInitialsClick()
+                                },
+                                onDelete = onClearSavedInitials
+                            )
+                        } else {
+                            DashedActionCard(
+                                label = "Add initials",
+                                testTag = "tablet_fillsign_add_initials_card",
+                                onClick = {
+                                    openPopover = null
+                                    onAddInitialsClick()
+                                }
+                            )
+                        }
                     }
                 }
             }

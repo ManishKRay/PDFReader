@@ -14,10 +14,9 @@ import kotlinx.coroutines.flow.Flow
         AnnotationEntity::class,
         BookmarkEntity::class,
         VoiceNoteEntity::class,
-        VocabWordEntity::class,
-        ChatMessageEntity::class
+        VocabWordEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -26,7 +25,6 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun bookmarkDao(): BookmarkDao
     abstract fun voiceNoteDao(): VoiceNoteDao
     abstract fun vocabDao(): VocabDao
-    abstract fun chatDao(): ChatDao
 
     companion object {
         @Volatile
@@ -39,13 +37,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS chat_messages")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "foliopdf_offline.db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
@@ -79,7 +83,6 @@ class FolioRepository(private val db: AppDatabase) {
     suspend fun updateExtractedText(docId: Long, text: String) = db.documentDao().updateExtractedText(docId, text)
     suspend fun deleteDocument(docId: Long) {
         db.annotationDao().deleteForDocument(docId)
-        db.chatDao().clearForDocument(docId)
         db.documentDao().deleteById(docId)
     }
 
@@ -117,9 +120,4 @@ class FolioRepository(private val db: AppDatabase) {
 
     suspend fun updateVocabWord(word: VocabWordEntity) = db.vocabDao().update(word)
     suspend fun deleteVocabWord(id: Long) = db.vocabDao().deleteById(id)
-
-    fun observeChatMessages(docId: Long): Flow<List<ChatMessageEntity>> = db.chatDao().observeForDocument(docId)
-    suspend fun addChatMessage(docId: Long, role: String, content: String): Long =
-        db.chatDao().insert(ChatMessageEntity(documentId = docId, role = role, content = content))
-    suspend fun clearChat(docId: Long) = db.chatDao().clearForDocument(docId)
 }

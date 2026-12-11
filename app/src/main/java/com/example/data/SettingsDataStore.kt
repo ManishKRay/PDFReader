@@ -11,6 +11,14 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class LinkedGoogleAccount(
+    val email: String,
+    val displayName: String = "",
+    val photoUrl: String = ""
+)
 
 private val Context.folioDataStore by preferencesDataStore(name = "foliopdf_settings")
 
@@ -58,7 +66,21 @@ data class UserSettings(
     val biometricGlobalEnabled: Boolean = false,
     val gridViewEnabled: Boolean = false,
     val pinnedFolders: Set<String> = emptySet(),
-    val syncedDriveFolders: Set<String> = emptySet()
+    val syncedDriveFolders: Set<String> = emptySet(),
+    val savedSignatureJson: String = "",
+    val savedInitialsJson: String = "",
+    val showTranslateButton: Boolean = true,
+    val showFullScreenButton: Boolean = true,
+    val showVocabButton: Boolean = true,
+    val showReadAloudButton: Boolean = true,
+    val showViewSettingsButton: Boolean = true,
+    val showSearchButton: Boolean = true,
+    val defaultZoom: Float = 1.0f,
+    val maxZoom: Float = 4.0f,
+    val showZoomIndicator: Boolean = false,
+    val cleanFullScreenMode: Boolean = true,
+    val linkedGoogleAccounts: List<LinkedGoogleAccount> = emptyList(),
+    val activeGoogleAccountEmail: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -84,6 +106,20 @@ class SettingsRepository(private val context: Context) {
         val GRID_VIEW = booleanPreferencesKey("grid_view")
         val PINNED_FOLDERS = stringSetPreferencesKey("pinned_folders")
         val SYNCED_DRIVE_FOLDERS = stringSetPreferencesKey("synced_drive_folders")
+        val SAVED_SIGNATURE_JSON = stringPreferencesKey("saved_signature_json")
+        val SAVED_INITIALS_JSON = stringPreferencesKey("saved_initials_json")
+        val SHOW_TRANSLATE_BUTTON = booleanPreferencesKey("show_translate_button")
+        val SHOW_FULLSCREEN_BUTTON = booleanPreferencesKey("show_fullscreen_button")
+        val SHOW_VOCAB_BUTTON = booleanPreferencesKey("show_vocab_button")
+        val SHOW_READ_ALOUD_BUTTON = booleanPreferencesKey("show_read_aloud_button")
+        val SHOW_VIEW_SETTINGS_BUTTON = booleanPreferencesKey("show_view_settings_button")
+        val SHOW_SEARCH_BUTTON = booleanPreferencesKey("show_search_button")
+        val DEFAULT_ZOOM = floatPreferencesKey("default_zoom")
+        val MAX_ZOOM = floatPreferencesKey("max_zoom")
+        val SHOW_ZOOM_INDICATOR = booleanPreferencesKey("show_zoom_indicator")
+        val CLEAN_FULLSCREEN_MODE = booleanPreferencesKey("clean_fullscreen_mode")
+        val LINKED_GOOGLE_ACCOUNTS = stringPreferencesKey("linked_google_accounts_json")
+        val ACTIVE_GOOGLE_ACCOUNT = stringPreferencesKey("active_google_account_email")
     }
 
     val settingsFlow: Flow<UserSettings> = context.folioDataStore.data.map { prefs ->
@@ -111,8 +147,58 @@ class SettingsRepository(private val context: Context) {
             biometricGlobalEnabled = prefs[Keys.BIOMETRIC_GLOBAL] ?: false,
             gridViewEnabled = prefs[Keys.GRID_VIEW] ?: false,
             pinnedFolders = prefs[Keys.PINNED_FOLDERS] ?: emptySet(),
-            syncedDriveFolders = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
+            syncedDriveFolders = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet(),
+            savedSignatureJson = prefs[Keys.SAVED_SIGNATURE_JSON] ?: "",
+            savedInitialsJson = prefs[Keys.SAVED_INITIALS_JSON] ?: "",
+            showTranslateButton = prefs[Keys.SHOW_TRANSLATE_BUTTON] ?: true,
+            showFullScreenButton = prefs[Keys.SHOW_FULLSCREEN_BUTTON] ?: true,
+            showVocabButton = prefs[Keys.SHOW_VOCAB_BUTTON] ?: true,
+            showReadAloudButton = prefs[Keys.SHOW_READ_ALOUD_BUTTON] ?: true,
+            showViewSettingsButton = prefs[Keys.SHOW_VIEW_SETTINGS_BUTTON] ?: true,
+            showSearchButton = prefs[Keys.SHOW_SEARCH_BUTTON] ?: true,
+            defaultZoom = (prefs[Keys.DEFAULT_ZOOM] ?: 1.0f).coerceIn(1.0f, 2.5f),
+            maxZoom = (prefs[Keys.MAX_ZOOM] ?: 4.0f).coerceIn(2.5f, 6.0f),
+            showZoomIndicator = prefs[Keys.SHOW_ZOOM_INDICATOR] ?: false,
+            cleanFullScreenMode = prefs[Keys.CLEAN_FULLSCREEN_MODE] ?: true,
+            linkedGoogleAccounts = parseLinkedAccounts(prefs[Keys.LINKED_GOOGLE_ACCOUNTS]),
+            activeGoogleAccountEmail = prefs[Keys.ACTIVE_GOOGLE_ACCOUNT] ?: ""
         )
+    }
+
+    private fun parseLinkedAccounts(raw: String?): List<LinkedGoogleAccount> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val email = obj.optString("email", "").trim()
+                    if (email.isNotBlank()) {
+                        add(
+                            LinkedGoogleAccount(
+                                email = email,
+                                displayName = obj.optString("name", "").trim(),
+                                photoUrl = obj.optString("photo", "").trim()
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeLinkedAccounts(list: List<LinkedGoogleAccount>): String {
+        val arr = JSONArray()
+        list.forEach { acc ->
+            arr.put(
+                JSONObject().apply {
+                    put("email", acc.email)
+                    put("name", acc.displayName)
+                    put("photo", acc.photoUrl)
+                }
+            )
+        }
+        return arr.toString()
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {
@@ -242,5 +328,98 @@ class SettingsRepository(private val context: Context) {
                 it.substringAfter('|', "") == localFolderName
             }.toSet()
         }
+    }
+
+    suspend fun setSavedSignatureJson(json: String) {
+        context.folioDataStore.edit { it[Keys.SAVED_SIGNATURE_JSON] = json }
+    }
+
+    suspend fun setSavedInitialsJson(json: String) {
+        context.folioDataStore.edit { it[Keys.SAVED_INITIALS_JSON] = json }
+    }
+
+    suspend fun setShowTranslateButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_TRANSLATE_BUTTON] = visible }
+    }
+
+    suspend fun setShowFullScreenButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_FULLSCREEN_BUTTON] = visible }
+    }
+
+    suspend fun setShowVocabButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_VOCAB_BUTTON] = visible }
+    }
+
+    suspend fun setShowReadAloudButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_READ_ALOUD_BUTTON] = visible }
+    }
+
+    suspend fun setShowViewSettingsButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_VIEW_SETTINGS_BUTTON] = visible }
+    }
+
+    suspend fun setShowSearchButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_SEARCH_BUTTON] = visible }
+    }
+
+    suspend fun setDefaultZoom(zoom: Float) {
+        context.folioDataStore.edit { it[Keys.DEFAULT_ZOOM] = zoom.coerceIn(1.0f, 2.5f) }
+    }
+
+    suspend fun setMaxZoom(zoom: Float) {
+        context.folioDataStore.edit { it[Keys.MAX_ZOOM] = zoom.coerceIn(2.5f, 6.0f) }
+    }
+
+    suspend fun setShowZoomIndicator(show: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_ZOOM_INDICATOR] = show }
+    }
+
+    suspend fun setCleanFullScreenMode(enabled: Boolean) {
+        context.folioDataStore.edit { it[Keys.CLEAN_FULLSCREEN_MODE] = enabled }
+    }
+
+    suspend fun upsertLinkedGoogleAccount(account: LinkedGoogleAccount, makeActive: Boolean = true) {
+        val cleanEmail = account.email.trim()
+        if (cleanEmail.isBlank()) return
+        context.folioDataStore.edit { prefs ->
+            val current = parseLinkedAccounts(prefs[Keys.LINKED_GOOGLE_ACCOUNTS]).toMutableList()
+            val idx = current.indexOfFirst { it.email.equals(cleanEmail, ignoreCase = true) }
+            val merged = if (idx >= 0) {
+                val existing = current[idx]
+                LinkedGoogleAccount(
+                    email = cleanEmail,
+                    displayName = account.displayName.ifBlank { existing.displayName },
+                    photoUrl = account.photoUrl.ifBlank { existing.photoUrl }
+                )
+            } else {
+                account.copy(email = cleanEmail)
+            }
+            if (idx >= 0) current[idx] = merged else current.add(merged)
+            prefs[Keys.LINKED_GOOGLE_ACCOUNTS] = serializeLinkedAccounts(current)
+            if (makeActive) {
+                prefs[Keys.ACTIVE_GOOGLE_ACCOUNT] = cleanEmail
+            }
+        }
+    }
+
+    suspend fun setActiveGoogleAccountEmail(email: String) {
+        context.folioDataStore.edit { it[Keys.ACTIVE_GOOGLE_ACCOUNT] = email.trim() }
+    }
+
+    suspend fun removeLinkedGoogleAccount(email: String): String {
+        var nextActive = ""
+        context.folioDataStore.edit { prefs ->
+            val remaining = parseLinkedAccounts(prefs[Keys.LINKED_GOOGLE_ACCOUNTS])
+                .filterNot { it.email.equals(email.trim(), ignoreCase = true) }
+            prefs[Keys.LINKED_GOOGLE_ACCOUNTS] = serializeLinkedAccounts(remaining)
+            val currentActive = prefs[Keys.ACTIVE_GOOGLE_ACCOUNT] ?: ""
+            nextActive = if (currentActive.equals(email.trim(), ignoreCase = true)) {
+                remaining.firstOrNull()?.email ?: ""
+            } else {
+                currentActive
+            }
+            prefs[Keys.ACTIVE_GOOGLE_ACCOUNT] = nextActive
+        }
+        return nextActive
     }
 }

@@ -34,8 +34,6 @@ import androidx.compose.material.icons.automirrored.filled.ChromeReaderMode
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Abc
-import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Bookmarks
@@ -46,22 +44,17 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MenuBook
-import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Print
-import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Summarize
@@ -70,9 +63,7 @@ import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewAgenda
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -532,7 +523,7 @@ internal fun ReaderOptionsBottomSheet(
                 SheetActionRow(Icons.Default.FileDownload, "Export as...", tag = "menu_export_as") { onDismiss(); onOpenExportAs() }
                 SheetActionRow(Icons.Default.Compress, "Compress PDF", tag = "menu_compress_pdf") { onDismiss(); onCompressPdf() }
                 SheetActionRow(Icons.Default.Lock, "Set password", tag = "menu_set_password") { onDismiss(); onSetPassword() }
-                SheetActionRow(Icons.Default.Translate, "Translate whole PDF", tag = "menu_translate_pdf") { onDismiss(); onTranslateWholePdf() }
+                SheetActionRow(Icons.Default.Translate, "Translate", tag = "menu_translate_pdf") { onDismiss(); onTranslateWholePdf() }
                 SheetActionRow(Icons.Default.Headphones, "Read aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
                 SheetActionRow(Icons.Default.Fullscreen, "Full-Screen View", tag = "menu_fullscreen") { onDismiss(); onToggleFullScreen() }
                 SheetActionRow(Icons.Default.Abc, "Vocabulary Vault", hasChevron = true, tag = "menu_vocab") { onDismiss(); onOpenVocabulary() }
@@ -710,7 +701,7 @@ internal fun ReaderSetPasswordDialog(
                     onValueChange = { password = it },
                     label = { Text("Password") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
@@ -718,19 +709,17 @@ internal fun ReaderSetPasswordDialog(
             }
         },
         confirmButton = {
-            Button(
+            FolioDialogConfirmButton(
+                text = "Lock",
                 enabled = password.length >= 4,
-                shape = RoundedCornerShape(12.dp),
                 onClick = {
                     onConfirmPassword(password)
                     onDismiss()
                 }
-            ) {
-                Text("Lock PDF")
-            }
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            FolioDialogCancelButton(onClick = onDismiss)
         }
     )
 }

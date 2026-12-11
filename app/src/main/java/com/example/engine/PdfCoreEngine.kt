@@ -875,58 +875,6 @@ object PdfCoreEngine {
         )
     }
 
-    /**
-     * Permanently burns all annotations (highlights, ink, shapes, Devanagari text boxes,
-     * signatures, stamps, images, redaction blackouts, and form values) into a flattened PDF.
-     */
-    suspend fun flattenPdfWithAnnotations(
-        context: Context,
-        sourceDoc: DocumentEntity,
-        annotations: List<AnnotationEntity>
-    ): DocumentEntity? = withContext(Dispatchers.IO) {
-        val srcFile = getCleanSourcePdfFile(context, sourceDoc)
-        if (!srcFile.exists()) return@withContext null
-        val pageCount = getPdfPageCount(srcFile)
-        if (pageCount <= 0) return@withContext null
-
-        val outFile = File(
-            getExportsDir(context),
-            "${sourceDoc.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")}_flattened_${System.currentTimeMillis()}.pdf"
-        )
-        val outDoc = PdfDocument()
-        val byPage = annotations.groupBy { it.pageIndex }
-
-        for (i in 0 until pageCount) {
-            val bmp = renderPdfPage(srcFile, i, targetWidthPx = 1190) ?: continue
-            val pageW = 595
-            val pageH = max(400, (595f * bmp.height / max(1, bmp.width)).toInt())
-            val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, i + 1).create()
-            val page = outDoc.startPage(pageInfo)
-            val canvas = page.canvas
-            canvas.drawBitmap(bmp, null, RectF(0f, 0f, pageW.toFloat(), pageH.toFloat()), null)
-
-            byPage[i].orEmpty().forEach { ann ->
-                drawAnnotationOnCanvas(context, canvas, ann, pageW.toFloat(), pageH.toFloat())
-            }
-
-            outDoc.finishPage(page)
-            bmp.recycle()
-        }
-
-        FileOutputStream(outFile).use { outDoc.writeTo(it) }
-        outDoc.close()
-
-        DocumentEntity(
-            title = "${sourceDoc.title} (Flattened)",
-            filePath = outFile.absolutePath,
-            format = DocFormat.PDF.name,
-            folderName = "Flattened",
-            fileSizeBytes = outFile.length(),
-            pageCount = pageCount,
-            extractedTextCache = sourceDoc.extractedTextCache
-        )
-    }
-
     private fun drawAnnotationOnCanvas(
         context: Context,
         canvas: Canvas,
@@ -1085,8 +1033,11 @@ object PdfCoreEngine {
                 canvas.restore()
             }
             AnnotationType.FREEHAND, AnnotationType.SIGNATURE -> {
-                // Support transparent image signatures stored in extraPathOrLabel
-                if (type == AnnotationType.SIGNATURE && ann.extraPathOrLabel.isNotBlank()) {
+                // Support transparent image signatures stored in extraPathOrLabel (ignore "sw:" stroke width tags)
+                val isImageSig = type == AnnotationType.SIGNATURE &&
+                    ann.extraPathOrLabel.isNotBlank() &&
+                    !ann.extraPathOrLabel.startsWith("sw:")
+                if (isImageSig) {
                     val sigFile = File(ann.extraPathOrLabel)
                     if (sigFile.exists()) {
                         val sigBmp = BitmapFactory.decodeFile(sigFile.absolutePath)
@@ -1097,21 +1048,30 @@ object PdfCoreEngine {
                         }
                     }
                 }
-                val pts = parseNormalizedPoints(ann.strokePointsJson)
-                if (pts.size >= 2) {
-                    val path = Path()
-                    path.moveTo(pts[0].first * w, pts[0].second * h)
-                    for (idx in 1 until pts.size) {
-                        path.lineTo(pts[idx].first * w, pts[idx].second * h)
-                    }
+                val parsedSw = ann.extraPathOrLabel.removePrefix("sw:").toFloatOrNull()
+                val strokeW = parsedSw?.div(2f)?.coerceIn(1.2f, 6.5f)
+                    ?: if (type == AnnotationType.SIGNATURE) 2.5f else 3.2f
+                val strokeList = parseNormalizedStrokes(ann.strokePointsJson)
+                if (strokeList.isNotEmpty()) {
                     val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = colorInt or 0xFF000000.toInt()
                         style = Paint.Style.STROKE
-                        strokeWidth = if (type == AnnotationType.SIGNATURE) 2.5f else 3.2f
+                        strokeWidth = strokeW
                         strokeCap = Paint.Cap.ROUND
                         strokeJoin = Paint.Join.ROUND
                     }
-                    canvas.drawPath(path, p)
+                    strokeList.forEach { pts ->
+                        if (pts.size >= 2) {
+                            val path = Path()
+                            path.moveTo(pts[0].first * w, pts[0].second * h)
+                            for (idx in 1 until pts.size) {
+                                path.lineTo(pts[idx].first * w, pts[idx].second * h)
+                            }
+                            canvas.drawPath(path, p)
+                        } else if (pts.size == 1) {
+                            canvas.drawPoint(pts[0].first * w, pts[0].second * h, p)
+                        }
+                    }
                 }
             }
             AnnotationType.IMAGE -> {
@@ -1369,6 +1329,53 @@ object PdfCoreEngine {
             arr.put(p)
         }
         return arr.toString()
+    }
+
+    /**
+     * Parses either multi-stroke JSON ([[[x,y],...], ...]) or legacy single-stroke JSON ([[x,y],...]).
+     */
+    fun parseNormalizedStrokes(json: String): List<List<Pair<Float, Float>>> {
+        if (json.isBlank()) return emptyList()
+        return try {
+            val outer = JSONArray(json)
+            if (outer.length() == 0) return emptyList()
+            val firstElem = outer.optJSONArray(0) ?: return emptyList()
+            if (firstElem.length() > 0 && firstElem.optJSONArray(0) != null) {
+                val strokes = ArrayList<List<Pair<Float, Float>>>(outer.length())
+                for (s in 0 until outer.length()) {
+                    val strokeArr = outer.optJSONArray(s) ?: continue
+                    val pts = ArrayList<Pair<Float, Float>>(strokeArr.length())
+                    for (i in 0 until strokeArr.length()) {
+                        val pair = strokeArr.optJSONArray(i) ?: continue
+                        if (pair.length() >= 2) {
+                            pts.add(pair.getDouble(0).toFloat() to pair.getDouble(1).toFloat())
+                        }
+                    }
+                    if (pts.isNotEmpty()) strokes.add(pts)
+                }
+                strokes
+            } else {
+                val single = parseNormalizedPoints(json)
+                if (single.isNotEmpty()) listOf(single) else emptyList()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun serializeNormalizedStrokes(strokes: List<List<Pair<Float, Float>>>): String {
+        val outer = JSONArray()
+        strokes.filter { it.isNotEmpty() }.forEach { stroke ->
+            val strokeArr = JSONArray()
+            stroke.forEach { (x, y) ->
+                val p = JSONArray()
+                p.put(x.toDouble())
+                p.put(y.toDouble())
+                strokeArr.put(p)
+            }
+            outer.put(strokeArr)
+        }
+        return outer.toString()
     }
 
     fun printPdfDirect(context: Context, doc: DocumentEntity): Boolean {

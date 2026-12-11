@@ -3,10 +3,11 @@ package com.example
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -18,10 +19,19 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -59,14 +69,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ai.configureAppCheck
 import com.example.data.DocumentEntity
 import com.example.engine.GoogleDriveEngine
 import com.example.ui.AudiobookBottomSheet
@@ -81,7 +89,6 @@ import com.example.ui.theme.FolioPdfTheme
 import com.example.viewmodel.FolioViewModel
 import com.example.viewmodel.LibraryFilter
 import com.example.viewmodel.MainDestination
-import java.io.File
 
 class MainActivity : FragmentActivity() {
 
@@ -89,9 +96,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1: Configure Firebase App Check with launch intent before any UI or Firebase calls
-        configureAppCheck(this, intent)
 
         pendingLaunchIntentState.value = intent
         enableEdgeToEdge()
@@ -207,8 +211,6 @@ private fun FolioAppShell(
     val vocabOnlineLookup by viewModel.vocabOnlineLookup.collectAsStateWithLifecycle()
 
     var showAudiobookSheet by remember { mutableStateOf(false) }
-    var pendingScanBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var cameraCaptureFile by remember { mutableStateOf<File?>(null) }
     var pendingImageTarget by remember { mutableStateOf<Triple<Int, Float, Float>>(Triple(-1, 0.5f, 0.45f)) }
     var pendingSigImageTarget by remember { mutableStateOf<Triple<Int, Float, Float>>(Triple(-1, 0.5f, 0.65f)) }
     var voiceSearchQuery by remember { mutableStateOf("") }
@@ -223,12 +225,8 @@ private fun FolioAppShell(
     // BackHandler: cleanly steps back across Reader, Vocabulary, Drive subfolders, Folders, and tabs
     val canHandleLibraryBack = destination == MainDestination.LIBRARY &&
         (selectedFolder != null || (libraryFilter == LibraryFilter.DRIVE && driveState.breadcrumbs.size > 1))
-    BackHandler(enabled = destination != MainDestination.LIBRARY || pendingScanBitmap != null || canHandleLibraryBack) {
-        if (pendingScanBitmap != null) {
-            pendingScanBitmap = null
-        } else {
-            viewModel.navigateBackFromDestination()
-        }
+    BackHandler(enabled = destination != MainDestination.LIBRARY || canHandleLibraryBack) {
+        viewModel.navigateBackFromDestination()
     }
 
     // Zero-Permission Storage Access Framework picker for PDF, DOCX, XLSX, PPTX, EPUB, TXT
@@ -254,30 +252,158 @@ private fun FolioAppShell(
         }
     }
 
-    // Google Drive OAuth Authorization launcher (Play Services Identity)
+    // Helper to explain SHA-1 / OAuth Console mismatch cleanly if Play Services rejects the APK signature
+    val formatDriveConsoleMismatchError: (Int, String?) -> String = { code, rawMsg ->
+        val actualSha1 = getAppSigningSha1(activity)
+        val expectedSha1 = "D1:06:A9:FC:61:F6:8B:07:CD:1E:96:61:24:14:E2:BD:94:CB:62:2F"
+        val isMismatch = actualSha1.isNotBlank() && !actualSha1.equals(expectedSha1, ignoreCase = true)
+        when {
+            isMismatch ->
+                "APK signing key mismatch (code $code). Installed APK SHA-1:\n$actualSha1\n\nRebuild using the repo's debug.keystore.base64 (or register this SHA-1 for ${activity.packageName} in Google Cloud Console)."
+            rawMsg?.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) == true || code == 10 ->
+                "Google Cloud OAuth client not recognized (code $code). Package: ${activity.packageName}\nSHA-1: ${actualSha1.ifBlank { "unknown" }}\nVerify Android OAuth client & Google Drive API in Google Cloud Console."
+            code == 7 -> "Network error while signing in to Google Drive."
+            code == 16 || code == 12501 -> "Google Drive sign-in cancelled."
+            else -> "Google Drive sign-in error (code $code): ${rawMsg ?: "try again"}"
+        }
+    }
+
+    var pendingLegacyDriveAccount by remember { mutableStateOf<android.accounts.Account?>(null) }
+    var pendingLegacyDisplayName by remember { mutableStateOf("") }
+    var pendingLegacyPhotoUrl by remember { mutableStateOf("") }
+    var pendingAuthAccountEmail by remember { mutableStateOf("") }
+
+    val legacyDriveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { consentRes ->
+        val acct = pendingLegacyDriveAccount
+        if (consentRes.resultCode == Activity.RESULT_OK && acct != null) {
+            activity.lifecycleScope.launch {
+                val tokenResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        GoogleAuthUtil.getToken(activity, acct, "oauth2:${GoogleDriveEngine.DRIVE_SCOPE}")
+                    }
+                }
+                val token = tokenResult.getOrNull()
+                if (!token.isNullOrBlank()) {
+                    viewModel.onDriveAccessTokenAcquired(
+                        accessToken = token,
+                        accountEmail = acct.name,
+                        displayName = pendingLegacyDisplayName,
+                        photoUrl = pendingLegacyPhotoUrl
+                    )
+                } else {
+                    val err = tokenResult.exceptionOrNull()
+                    viewModel.onDriveAuthFailed(
+                        formatDriveConsoleMismatchError(8, err?.localizedMessage)
+                    )
+                }
+            }
+        } else {
+            viewModel.onDriveAuthFailed("Google Drive sign-in cancelled.")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    val legacyDriveSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        try {
+            val account = GoogleSignIn.getSignedInAccountFromIntent(res.data).getResult(ApiException::class.java)
+            val androidAccount = account?.account
+            if (androidAccount == null) {
+                viewModel.onDriveAuthFailed("Could not read Google account for Drive.")
+                return@rememberLauncherForActivityResult
+            }
+            val acctEmail = account.email?.trim().orEmpty().ifBlank { androidAccount.name }
+            val acctName = account.displayName?.trim().orEmpty()
+            val acctPhoto = account.photoUrl?.toString().orEmpty()
+            pendingLegacyDriveAccount = androidAccount
+            pendingLegacyDisplayName = acctName
+            pendingLegacyPhotoUrl = acctPhoto
+            activity.lifecycleScope.launch {
+                val tokenRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        GoogleAuthUtil.getToken(activity, androidAccount, "oauth2:${GoogleDriveEngine.DRIVE_SCOPE}")
+                    }
+                }
+                tokenRes.onSuccess { token ->
+                    if (token.isNotBlank()) {
+                        viewModel.onDriveAccessTokenAcquired(
+                            accessToken = token,
+                            accountEmail = acctEmail,
+                            displayName = acctName,
+                            photoUrl = acctPhoto
+                        )
+                    } else {
+                        viewModel.onDriveAuthFailed("No access token returned by Google Drive.")
+                    }
+                }.onFailure { err ->
+                    if (err is UserRecoverableAuthException && err.intent != null) {
+                        legacyDriveConsentLauncher.launch(err.intent!!)
+                    } else {
+                        viewModel.onDriveAuthFailed(formatDriveConsoleMismatchError(8, err.localizedMessage))
+                    }
+                }
+            }
+        } catch (e: ApiException) {
+            viewModel.onDriveAuthFailed(formatDriveConsoleMismatchError(e.statusCode, e.statusMessage))
+        } catch (e: Exception) {
+            viewModel.onDriveAuthFailed("Google Drive sign-in failed: ${e.localizedMessage ?: "unknown"}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    val launchLegacyGoogleDriveSignIn: (Boolean) -> Unit = { forceAccountPicker ->
+        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestScopes(Scope(GoogleDriveEngine.DRIVE_SCOPE))
+            .build()
+        val client = GoogleSignIn.getClient(activity, gso)
+        if (forceAccountPicker) {
+            // Clearing the single-slot client session forces Android's full Google Account Picker
+            // so the user can pick any account or add unlimited additional Google accounts.
+            client.signOut().addOnCompleteListener {
+                legacyDriveSignInLauncher.launch(client.signInIntent)
+            }
+        } else {
+            legacyDriveSignInLauncher.launch(client.signInIntent)
+        }
+    }
+
+    val launchAddGoogleAccount: () -> Unit = {
+        launchLegacyGoogleDriveSignIn(true)
+    }
+
+    // Google Drive OAuth Authorization launcher (Play Services Identity, with automatic GoogleSignIn fallback)
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        val requestedEmail = pendingAuthAccountEmail
+        pendingAuthAccountEmail = ""
         if (result.data != null) {
             try {
                 val authResult = Identity.getAuthorizationClient(activity)
                     .getAuthorizationResultFromIntent(result.data)
                 val token = authResult.accessToken
                 if (!token.isNullOrBlank()) {
-                    viewModel.onDriveAccessTokenAcquired(token)
+                    viewModel.onDriveAccessTokenAcquired(
+                        accessToken = token,
+                        accountEmail = requestedEmail
+                    )
                 } else if (result.resultCode == Activity.RESULT_OK) {
                     viewModel.onDriveAuthFailed("Could not obtain Google Drive access token.")
                 } else {
                     viewModel.onDriveAuthFailed("Google Drive sign-in cancelled.")
                 }
             } catch (e: ApiException) {
-                val detail = when (e.statusCode) {
-                    10 -> "App signing SHA-1 mismatch (code 10). Reinstall the properly signed APK."
-                    7 -> "Network error while signing in to Google Drive."
-                    16 -> "Google Drive sign-in cancelled."
-                    else -> "Google Drive sign-in error (code ${e.statusCode}): ${e.statusMessage ?: "try again"}"
+                val isConsoleErr = e.statusCode == 8 || e.statusCode == 10 ||
+                    e.statusMessage?.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) == true
+                if (isConsoleErr) {
+                    launchLegacyGoogleDriveSignIn(true)
+                } else {
+                    viewModel.onDriveAuthFailed(formatDriveConsoleMismatchError(e.statusCode, e.statusMessage))
                 }
-                viewModel.onDriveAuthFailed(detail)
             } catch (e: Exception) {
                 viewModel.onDriveAuthFailed("Google Drive sign-in failed: ${e.localizedMessage ?: "unknown"}")
             }
@@ -286,49 +412,127 @@ private fun FolioAppShell(
         }
     }
 
-    val launchGoogleDriveAuth: () -> Unit = {
-        val request = AuthorizationRequest.builder()
+    val authorizeSpecificGoogleAccount: (String, Boolean) -> Unit = { email, silentOnly ->
+        val cleanEmail = email.trim()
+        val androidAcct = android.accounts.Account(cleanEmail, "com.google")
+        val fallbackDirectToken: () -> Unit = {
+            if (!silentOnly) {
+                val known = settings.linkedGoogleAccounts.firstOrNull {
+                    it.email.equals(cleanEmail, ignoreCase = true)
+                }
+                pendingLegacyDriveAccount = androidAcct
+                pendingLegacyDisplayName = known?.displayName.orEmpty()
+                pendingLegacyPhotoUrl = known?.photoUrl.orEmpty()
+                activity.lifecycleScope.launch {
+                    val tokenRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            GoogleAuthUtil.getToken(activity, androidAcct, "oauth2:${GoogleDriveEngine.DRIVE_SCOPE}")
+                        }
+                    }
+                    tokenRes.onSuccess { token ->
+                        if (token.isNotBlank()) {
+                            viewModel.onDriveAccessTokenAcquired(
+                                accessToken = token,
+                                accountEmail = cleanEmail,
+                                displayName = known?.displayName.orEmpty(),
+                                photoUrl = known?.photoUrl.orEmpty()
+                            )
+                        } else {
+                            launchLegacyGoogleDriveSignIn(true)
+                        }
+                    }.onFailure { err ->
+                        if (err is UserRecoverableAuthException && err.intent != null) {
+                            legacyDriveConsentLauncher.launch(err.intent!!)
+                        } else {
+                            launchLegacyGoogleDriveSignIn(true)
+                        }
+                    }
+                }
+            }
+        }
+
+        val reqBuilder = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
-            .build()
+        if (cleanEmail.isNotBlank()) {
+            reqBuilder.setAccount(androidAcct)
+        }
         Identity.getAuthorizationClient(activity)
-            .authorize(request)
+            .authorize(reqBuilder.build())
             .addOnSuccessListener { authResult ->
                 if (authResult.hasResolution()) {
-                    val intentSender = authResult.pendingIntent?.intentSender
-                    if (intentSender != null) {
-                        driveAuthLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-                    } else {
-                        viewModel.onDriveAuthFailed("Google Drive consent screen unavailable.")
+                    if (!silentOnly) {
+                        val intentSender = authResult.pendingIntent?.intentSender
+                        if (intentSender != null) {
+                            pendingAuthAccountEmail = cleanEmail
+                            driveAuthLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                        } else {
+                            fallbackDirectToken()
+                        }
                     }
                 } else {
                     val token = authResult.accessToken
                     if (!token.isNullOrBlank()) {
-                        viewModel.onDriveAccessTokenAcquired(token)
-                    } else {
-                        viewModel.onDriveAuthFailed("No access token returned by Google Drive.")
+                        viewModel.onDriveAccessTokenAcquired(
+                            accessToken = token,
+                            accountEmail = cleanEmail,
+                            silent = silentOnly
+                        )
+                    } else if (!silentOnly) {
+                        fallbackDirectToken()
                     }
                 }
             }
-            .addOnFailureListener { e ->
-                viewModel.onDriveAuthFailed("Google Sign-In failed: ${e.localizedMessage ?: "Check Google Play Services"}")
+            .addOnFailureListener {
+                if (!silentOnly) {
+                    fallbackDirectToken()
+                }
             }
     }
 
-    // Silently restore an already-authorized Google Drive token on launch so Drive PDFs
+    val switchGoogleAccount: (String) -> Unit = { email ->
+        if (!viewModel.trySwitchToCachedGoogleAccount(email)) {
+            authorizeSpecificGoogleAccount(email, false)
+        }
+    }
+
+    val removeGoogleAccount: (String) -> Unit = { email ->
+        viewModel.removeLinkedGoogleAccount(email) { nextEmail ->
+            authorizeSpecificGoogleAccount(nextEmail, false)
+        }
+    }
+
+    val launchGoogleDriveAuth: () -> Unit = {
+        val activeEmail = settings.activeGoogleAccountEmail
+        if (activeEmail.isNotBlank()) {
+            authorizeSpecificGoogleAccount(activeEmail, false)
+        } else {
+            launchAddGoogleAccount()
+        }
+    }
+
+    // Silently restore the user's active Google Drive account on launch so Drive PDFs
     // automatically sync highlights across devices without interrupting the user.
-    LaunchedEffect(Unit) {
+    var didRestoreSilentDrive by remember { mutableStateOf(false) }
+    LaunchedEffect(settings.activeGoogleAccountEmail) {
+        if (didRestoreSilentDrive) return@LaunchedEffect
+        didRestoreSilentDrive = true
         try {
-            val silentRequest = AuthorizationRequest.builder()
-                .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
-                .build()
-            Identity.getAuthorizationClient(activity)
-                .authorize(silentRequest)
-                .addOnSuccessListener { authResult ->
-                    val token = if (!authResult.hasResolution()) authResult.accessToken else null
-                    if (!token.isNullOrBlank()) {
-                        viewModel.onDriveAccessTokenAcquired(token, silent = true)
+            val preferredEmail = settings.activeGoogleAccountEmail
+            if (preferredEmail.isNotBlank()) {
+                authorizeSpecificGoogleAccount(preferredEmail, true)
+            } else {
+                val silentRequest = AuthorizationRequest.builder()
+                    .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
+                    .build()
+                Identity.getAuthorizationClient(activity)
+                    .authorize(silentRequest)
+                    .addOnSuccessListener { authResult ->
+                        val token = if (!authResult.hasResolution()) authResult.accessToken else null
+                        if (!token.isNullOrBlank()) {
+                            viewModel.onDriveAccessTokenAcquired(token, silent = true)
+                        }
                     }
-                }
+            }
         } catch (_: Exception) {
             // Silent check; user can still connect explicitly from Drive tab anytime
         }
@@ -388,54 +592,25 @@ private fun FolioAppShell(
         }
     }
 
-    // Zero-Permission Photo Picker for Perspective Scan Fix
-    val galleryScanLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        uri?.let {
-            context.contentResolver.openInputStream(it)?.use { stream ->
-                pendingScanBitmap = BitmapFactory.decodeStream(stream)
-                viewModel.navigateTo(MainDestination.TOOLS)
-            }
-        }
-    }
-
-    // Camera capture launcher
-    val takePictureLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        val file = cameraCaptureFile
-        if (success && file != null && file.exists()) {
-            pendingScanBitmap = BitmapFactory.decodeFile(file.absolutePath)
-            viewModel.navigateTo(MainDestination.TOOLS)
-        }
-    }
-
-    val launchCameraScan = {
-        val outFile = File(context.cacheDir, "scan_${System.currentTimeMillis()}.jpg")
-        cameraCaptureFile = outFile
-        val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-        takePictureLauncher.launch(uri)
-    }
-
-    // Runtime Dangerous Permission Launchers (CAMERA, RECORD_AUDIO, POST_NOTIFICATIONS)
-    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) launchCameraScan() else viewModel.emitMessage("Camera permission denied. Use Photo Perspective from gallery instead.")
-    }
-
+    // Runtime Dangerous Permission Launchers (RECORD_AUDIO, POST_NOTIFICATIONS)
     val audioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) viewModel.toggleVoiceNoteRecording() else viewModel.emitMessage("Microphone permission is needed for Voice Notes.")
     }
 
-    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.audiobookController.refreshNotificationIfActive()
         showAudiobookSheet = true
     }
 
-    val requestCameraWithPermission = {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            launchCameraScan()
-        } else {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+    val readAloudNotifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.audiobookController.refreshNotificationIfActive()
+    }
+
+    val ensureReadAloudNotificationPermission: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            readAloudNotifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -609,6 +784,9 @@ private fun FolioAppShell(
                             onImportPicker = launchDocumentPicker,
                             onPickDeviceFolder = { folderTreeLauncher.launch(null) },
                             onConnectGoogleDrive = launchGoogleDriveAuth,
+                            onAddGoogleAccount = launchAddGoogleAccount,
+                            onSwitchGoogleAccount = switchGoogleAccount,
+                            onRemoveGoogleAccount = removeGoogleAccount,
                             onDisconnectGoogleDrive = viewModel::disconnectGoogleDrive,
                             onOpenDriveFolder = viewModel::openDriveFolder,
                             onDriveBreadcrumbClick = viewModel::navigateDriveBreadcrumb,
@@ -649,7 +827,10 @@ private fun FolioAppShell(
                             onGoToPage = viewModel::goToPage,
                             onVisiblePageChanged = viewModel::onVisiblePageChanged,
                             onSaveScrollPosition = viewModel::saveReaderScrollPosition,
-                            onStartReadAloud = viewModel::startAudiobookForActivePage,
+                            onStartReadAloud = {
+                                ensureReadAloudNotificationPermission()
+                                viewModel.startAudiobookForActivePage()
+                            },
                             onToggleAudioPlayPause = { viewModel.audiobookController.togglePlayPause() },
                             onAudioPrevSentence = { viewModel.audiobookController.prevSentence() },
                             onAudioNextSentence = { viewModel.audiobookController.nextSentence() },
@@ -660,7 +841,6 @@ private fun FolioAppShell(
                             onSetPdfColorFilter = viewModel::setPdfColorFilter,
                             onToggleWholeViewTranslation = { viewModel.toggleWholeViewTranslation() },
                             onChangeWholeViewTranslationLang = viewModel::changeWholeViewTranslationLanguage,
-                            onTranslateAllPages = viewModel::translateAllPagesInWholeView,
                             onEnsurePageTranslated = viewModel::ensurePageTranslated,
                             onToggleFullScreenAmoledNight = viewModel::toggleFullScreenAmoledNight,
                             onToggleFullScreenReader = viewModel::toggleFullScreenReader,
@@ -730,12 +910,26 @@ private fun FolioAppShell(
                             onSaveToGoogleDrive = { viewModel.saveActiveDocumentToGoogleDrive(launchGoogleDriveAuth) },
                             onPrintActive = viewModel::printDocument,
                             onPdfPageTap = viewModel::onPdfPageTap,
+                            onPdfWordLongPress = viewModel::onPdfWordLongPress,
+                            onDismissWordActionMenu = viewModel::dismissWordActionMenu,
+                            onDefineSelectedWord = viewModel::defineSelectedWord,
+                            onStartReadAloudFromWord = { pageIdx, wordBox, fallbackWord ->
+                                ensureReadAloudNotificationPermission()
+                                viewModel.startAudiobookFromSelectedWord(pageIdx, wordBox, fallbackWord)
+                            },
+                            onCopyWordText = { wordText ->
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("PDF Text", wordText))
+                                viewModel.emitMessage("Copied \"$wordText\"")
+                            },
                             onToggleTapVocab = viewModel::toggleTapVocabEnabled,
                             onWordTap = viewModel::lookupTappedWord,
                             onSaveWordLookup = viewModel::saveCurrentWordLookup,
                             onDismissWordLookup = viewModel::dismissWordLookup,
                             onOpenVocabularyTab = viewModel::openVocabularyFromReader,
                             onSpeakWord = { viewModel.audiobookController.speakSingleWord(it) },
+                            onSaveSignaturePreset = viewModel::saveSignaturePreset,
+                            onOpenSettingsTab = { viewModel.navigateTo(MainDestination.SETTINGS) },
                             onBackFromReader = viewModel::navigateBackFromDestination
                         )
 
@@ -766,12 +960,6 @@ private fun FolioAppShell(
                         MainDestination.TOOLS -> ToolsHubScreen(
                             documents = allDocs,
                             isBusy = isToolBusy,
-                            pendingScanBitmap = pendingScanBitmap,
-                            onDismissScanPreview = { pendingScanBitmap = null },
-                            onConfirmScanPerspective = { bmp, corners, enhance, title ->
-                                pendingScanBitmap = null
-                                viewModel.saveScannedPerspectivePdf(bmp, corners, enhance, title)
-                            },
                             onPickImagesToPdf = {
                                 imagesToPdfLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
@@ -781,16 +969,16 @@ private fun FolioAppShell(
                             onLockPassword = viewModel::lockDocumentWithPassword,
                             onUnlockPassword = viewModel::unlockDocumentWithPassword,
                             onOpenReaderEdit = {
-                                viewModel.ensureActiveDocumentForAi()
+                                viewModel.ensureActiveDocumentSelected()
                                 viewModel.navigateTo(MainDestination.READER)
                             },
                             onOpenReflowReader = {
-                                viewModel.ensureActiveDocumentForAi()
+                                viewModel.ensureActiveDocumentSelected()
                                 if (!readerState.isReflowMode) viewModel.toggleReflowMode()
                                 viewModel.navigateTo(MainDestination.READER)
                             },
                             onOpenReadAloud = {
-                                viewModel.ensureActiveDocumentForAi()
+                                viewModel.ensureActiveDocumentSelected()
                                 showAudiobookSheet = true
                             },
                             onOpenVocabFlashcards = { viewModel.navigateTo(MainDestination.VAULT) }
@@ -798,14 +986,24 @@ private fun FolioAppShell(
 
                         MainDestination.SETTINGS -> SettingsScreen(
                             settings = settings,
+                            activeGoogleEmail = driveState.activeAccountEmail.ifBlank { settings.activeGoogleAccountEmail },
+                            isGoogleConnected = driveState.isConnected,
+                            onAddGoogleAccount = launchAddGoogleAccount,
+                            onSwitchGoogleAccount = switchGoogleAccount,
+                            onRemoveGoogleAccount = removeGoogleAccount,
                             onSetTheme = viewModel::setThemeMode,
                             onSetLanguage = viewModel::setLanguage,
                             onSetAutoAddVocab = viewModel::setAutoAddVocabOnTap,
-                            onSetPdfScrollMode = viewModel::setPdfScrollMode,
-                            onSetPdfColorFilter = viewModel::setPdfColorFilter,
-                            onSetNightWarmth = viewModel::setNightWarmth,
-                            onSetReflowFontSize = viewModel::setReflowFontSize,
-                            onSetAutoScrollSpeed = viewModel::setAutoScrollSpeed
+                            onSetShowTranslateButton = viewModel::setShowTranslateButton,
+                            onSetShowFullScreenButton = viewModel::setShowFullScreenButton,
+                            onSetShowVocabButton = viewModel::setShowVocabButton,
+                            onSetShowReadAloudButton = viewModel::setShowReadAloudButton,
+                            onSetShowViewSettingsButton = viewModel::setShowViewSettingsButton,
+                            onSetShowSearchButton = viewModel::setShowSearchButton,
+                            onSetDefaultZoom = viewModel::setDefaultZoom,
+                            onSetMaxZoom = viewModel::setMaxZoom,
+                            onSetShowZoomIndicator = viewModel::setShowZoomIndicator,
+                            onSetCleanFullScreenMode = viewModel::setCleanFullScreenMode
                         )
                     }
                 }
@@ -822,7 +1020,10 @@ private fun FolioAppShell(
             documentTitleFallback = activeDoc?.title.orEmpty(),
             coverBitmap = coverBmp,
             onDismiss = { showAudiobookSheet = false },
-            onStartPageRead = viewModel::startAudiobookForActivePage,
+            onStartPageRead = {
+                ensureReadAloudNotificationPermission()
+                viewModel.startAudiobookForActivePage()
+            },
             onTogglePlayPause = { viewModel.audiobookController.togglePlayPause() },
             onPrevSentence = { viewModel.audiobookController.prevSentence() },
             onNextSentence = { viewModel.audiobookController.nextSentence() },
@@ -830,12 +1031,43 @@ private fun FolioAppShell(
             onStop = { viewModel.audiobookController.stop() },
             onSpeedChange = viewModel::setTtsSpeed,
             onPitchChange = { viewModel.audiobookController.setSpeechPitch(it) },
+            onResetNaturalTone = { viewModel.audiobookController.resetNaturalTone() },
+            onToggleStudioHdVoices = { viewModel.audiobookController.setPreferStudioHdVoices(it) },
+            onToggleAutoMatchLanguage = { viewModel.audiobookController.setAutoMatchHindiEnglish(it) },
             onSelectVoiceModule = { viewModel.audiobookController.selectVoiceModule(it) },
+            onPreviewVoiceModule = { viewModel.audiobookController.previewVoiceModule(it) },
             onPreviewVoice = { viewModel.audiobookController.previewCurrentVoice() },
+            onRefreshVoices = { viewModel.audiobookController.refreshAvailableVoices() },
             onSelectVoice = { viewModel.audiobookController.selectVoice(it) },
             onSleepTimerSelect = { viewModel.audiobookController.setSleepTimerMinutes(it) },
             onToggleAutoPageTurn = viewModel::setAutoPageTurn,
             onToggleSmartClean = viewModel::setSmartClean
         )
+    }
+}
+
+private fun getAppSigningSha1(context: Context): String {
+    return try {
+        val pm = context.packageManager
+        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo
+            val sigs = if (signingInfo?.hasMultipleSigners() == true) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo?.signingCertificateHistory
+            }
+            sigs?.firstOrNull()?.toByteArray()
+        } else {
+            @Suppress("DEPRECATION")
+            val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            info.signatures?.firstOrNull()?.toByteArray()
+        }
+        if (certBytes == null) return ""
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { b -> "%02X".format(b) }
+    } catch (_: Exception) {
+        ""
     }
 }

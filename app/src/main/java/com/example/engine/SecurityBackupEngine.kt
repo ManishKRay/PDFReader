@@ -147,62 +147,6 @@ object SecurityBackupEngine {
         prompt.authenticate(info)
     }
 
-    /**
-     * Creates a complete local ZIP backup containing all library documents,
-     * vocabulary vault CSV, and annotations JSON (ready for local archival or Drive upload).
-     */
-    suspend fun createLocalZipBackup(
-        context: Context,
-        documents: List<DocumentEntity>,
-        vocab: List<VocabWordEntity>,
-        annotations: List<AnnotationEntity>
-    ): File = withContext(Dispatchers.IO) {
-        val zipFile = File(
-            PdfCoreEngine.getExportsDir(context),
-            "FolioPDF_Backup_${System.currentTimeMillis()}.zip"
-        )
-        ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
-            // 1. Add documents
-            documents.forEach { doc ->
-                val f = File(doc.filePath)
-                if (f.exists()) {
-                    zos.putNextEntry(ZipEntry("documents/${f.name}"))
-                    FileInputStream(f).use { it.copyTo(zos) }
-                    zos.closeEntry()
-                }
-            }
-            // 2. Add vocabulary CSV
-            val vocabCsv = buildString {
-                appendLine("No,Word,WordType,Translation,EnglishMeaning")
-                vocab.forEachIndexed { idx, w ->
-                    appendLine("${idx + 1},\"${w.word}\",\"${w.partOfSpeech}\",\"${w.translatedMeaning}\",\"${w.englishMeaning}\"")
-                }
-            }
-            zos.putNextEntry(ZipEntry("vocabulary.csv"))
-            zos.write(vocabCsv.toByteArray(Charsets.UTF_8))
-            zos.closeEntry()
-
-            // 3. Add annotations JSON
-            val annArr = JSONArray()
-            annotations.forEach { a ->
-                annArr.put(
-                    JSONObject().apply {
-                        put("documentId", a.documentId)
-                        put("pageIndex", a.pageIndex)
-                        put("type", a.type)
-                        put("textContent", a.textContent)
-                        put("xNorm", a.xNorm)
-                        put("yNorm", a.yNorm)
-                    }
-                )
-            }
-            zos.putNextEntry(ZipEntry("annotations_backup.json"))
-            zos.write(annArr.toString(2).toByteArray(Charsets.UTF_8))
-            zos.closeEntry()
-        }
-        zipFile
-    }
-
     fun shareFileViaSystemSheet(context: Context, file: File, mimeType: String, chooserTitle: String) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {

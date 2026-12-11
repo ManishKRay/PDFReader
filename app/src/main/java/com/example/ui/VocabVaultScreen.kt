@@ -263,17 +263,20 @@ fun VocabVaultScreen(
                     }
                 }
 
-                // Live Online Dictionary Lookup Result Card
+                // Live Online Dictionary Lookup Result Card (unified crisp solid theme)
                 if (onlineLookup != null) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                    Surface(
+                        shape = FolioDialogShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        tonalElevation = 0.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("vocab_online_lookup_card")
                     ) {
                         Column(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -284,7 +287,7 @@ fun VocabVaultScreen(
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (onlineLookup.isAiEnriching) {
+                                if (onlineLookup.isLoading) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     Spacer(Modifier.width(8.dp))
                                 }
@@ -299,7 +302,7 @@ fun VocabVaultScreen(
                                 Text(
                                     text = "${language.displayName}: ${onlineLookup.translatedMeaning}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.secondary,
+                                    color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
@@ -314,9 +317,10 @@ fun VocabVaultScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            if (!onlineLookup.isAiEnriching) {
+                            if (!onlineLookup.isLoading) {
                                 Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                                    Button(
+                                    FolioDialogConfirmButton(
+                                        text = "Save",
                                         onClick = {
                                             onSaveWord(
                                                 onlineLookup.word,
@@ -328,53 +332,57 @@ fun VocabVaultScreen(
                                             )
                                         },
                                         modifier = Modifier.testTag("vocab_save_online_lookup_button")
-                                    ) {
-                                        Text("Save")
-                                    }
+                                    )
                                 }
                             }
                         }
                     }
                 } else if (offlineDictMatch != null) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                    Surface(
+                        shape = FolioDialogShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        tonalElevation = 0.dp,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     "${offlineDictMatch.word} (${offlineDictMatch.partOfSpeech})",
                                     style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
                                     "${language.displayName}: ${offlineDictMatch.meaningFor(language)}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    fontWeight = FontWeight.SemiBold
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Medium
                                 )
                                 Text(
                                     "English: ${offlineDictMatch.englishMeaning}",
-                                    style = MaterialTheme.typography.bodySmall
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Spacer(Modifier.width(8.dp))
-                            Button(onClick = {
-                                onSaveWord(
-                                    offlineDictMatch.word,
-                                    offlineDictMatch.partOfSpeech,
-                                    offlineDictMatch.englishMeaning,
-                                    offlineDictMatch.meaningFor(language),
-                                    "",
-                                    ""
-                                )
-                            }) {
-                                Text("Add")
-                            }
+                            FolioDialogConfirmButton(
+                                text = "Add",
+                                onClick = {
+                                    onSaveWord(
+                                        offlineDictMatch.word,
+                                        offlineDictMatch.partOfSpeech,
+                                        offlineDictMatch.englishMeaning,
+                                        offlineDictMatch.meaningFor(language),
+                                        "",
+                                        ""
+                                    )
+                                }
+                            )
                         }
                     }
                 }
@@ -661,7 +669,7 @@ private fun AddCustomVocabDialog(
                     onValueChange = { word = it },
                     label = { Text("Word") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -675,7 +683,7 @@ private fun AddCustomVocabDialog(
                     value = translation,
                     onValueChange = { translation = it },
                     label = { Text("${language.displayName} Meaning(s)") },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -683,16 +691,16 @@ private fun AddCustomVocabDialog(
                     value = meaning,
                     onValueChange = { meaning = it },
                     label = { Text("English Meaning(s)") },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            Button(
+            FolioDialogConfirmButton(
+                text = "Add",
                 enabled = word.isNotBlank() && (translation.isNotBlank() || meaning.isNotBlank()),
-                shape = RoundedCornerShape(12.dp),
                 onClick = {
                     onSave(
                         word.trim(),
@@ -701,8 +709,8 @@ private fun AddCustomVocabDialog(
                         translation.trim().ifBlank { meaning.trim() }
                     )
                 }
-            ) { Text("Add") }
+            )
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
     )
 }

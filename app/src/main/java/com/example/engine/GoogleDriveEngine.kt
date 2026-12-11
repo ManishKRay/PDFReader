@@ -29,6 +29,12 @@ data class DriveBreadcrumb(
     val name: String
 )
 
+data class DriveUserProfile(
+    val email: String,
+    val displayName: String = "",
+    val photoUrl: String = ""
+)
+
 data class DriveSyncedAnnotation(
     val uid: String,
     val pageIndex: Int,
@@ -71,6 +77,39 @@ object GoogleDriveEngine {
     private val sidecarIdCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile
     private var cachedSyncFolderId: String? = null
+
+    fun clearAccountCaches() {
+        sidecarIdCache.clear()
+        cachedSyncFolderId = null
+    }
+
+    suspend fun fetchAccountProfile(accessToken: String): Result<DriveUserProfile> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = URL("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName,photoLink)")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            if (code !in 200..299) {
+                error("Profile lookup failed ($code)")
+            }
+            val user = JSONObject(body).optJSONObject("user") ?: error("Missing user profile")
+            val email = user.optString("emailAddress", "").trim()
+            if (email.isBlank()) error("Missing email address")
+            DriveUserProfile(
+                email = email,
+                displayName = user.optString("displayName", "").trim(),
+                photoUrl = user.optString("photoLink", "").trim()
+            )
+        }
+    }
 
     private val SUPPORTED_MIME_TYPES = setOf(
         "application/pdf",

@@ -34,10 +34,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Delete
@@ -82,12 +84,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import org.json.JSONObject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -111,10 +115,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -251,8 +257,10 @@ fun InteractiveAnnotationCanvasOverlay(
             EditorToolMode.FORM_CROSS,
             EditorToolMode.FORM_CHECK,
             EditorToolMode.FORM_DOT,
+            EditorToolMode.FORM_OVAL_MARK,
             EditorToolMode.FORM_CIRCLE_MARK,
-            EditorToolMode.FORM_LINE_MARK -> Modifier.pointerInput(activeTool) {
+            EditorToolMode.FORM_LINE_MARK,
+            EditorToolMode.FORM_DATE -> Modifier.pointerInput(activeTool) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
@@ -271,6 +279,8 @@ fun InteractiveAnnotationCanvasOverlay(
                     val h = size.height.toFloat().coerceAtLeast(1f)
                     val xNorm = (lastPos.x / w).coerceIn(0f, 1f)
                     val yNorm = (lastPos.y / h).coerceIn(0f, 1f)
+                    val markFontSp = (11f + latestStrokeWidth * 1.15f).coerceIn(12f, 24f)
+                    val markStrokeTag = "sw:${latestStrokeWidth.coerceIn(2.5f, 11f)}"
                     when (activeTool) {
                         EditorToolMode.ERASER -> latestEraseNear(xNorm, yNorm)
                         EditorToolMode.EDIT_TEXT -> latestRequestEditText(xNorm, yNorm)
@@ -286,34 +296,54 @@ fun InteractiveAnnotationCanvasOverlay(
                             (xNorm - 0.03f).coerceIn(0.01f, 0.92f),
                             (yNorm - 0.02f).coerceIn(0.01f, 0.94f),
                             0.07f, 0.04f, "", "✗",
-                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = 15f, isBold = true).toJson()
+                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = markFontSp, isBold = true).toJson()
                         )
                         EditorToolMode.FORM_CHECK -> latestAddAnnotation(
                             AnnotationType.FORM_FIELD,
                             (xNorm - 0.03f).coerceIn(0.01f, 0.92f),
                             (yNorm - 0.02f).coerceIn(0.01f, 0.94f),
                             0.07f, 0.04f, "", "✓",
-                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = 16f, isBold = true).toJson()
+                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = markFontSp + 1f, isBold = true).toJson()
                         )
                         EditorToolMode.FORM_DOT -> latestAddAnnotation(
                             AnnotationType.FORM_FIELD,
                             (xNorm - 0.025f).coerceIn(0.01f, 0.93f),
                             (yNorm - 0.02f).coerceIn(0.01f, 0.94f),
                             0.06f, 0.036f, "", "●",
-                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = 14f, isBold = true).toJson()
+                            PdfTextStyleMeta(fontFamily = "SANS", fontSizeSp = markFontSp - 1f, isBold = true).toJson()
+                        )
+                        EditorToolMode.FORM_OVAL_MARK -> latestAddAnnotation(
+                            AnnotationType.SHAPE_CIRCLE,
+                            (xNorm - 0.04f).coerceIn(0.01f, 0.88f),
+                            (yNorm - 0.026f).coerceIn(0.01f, 0.92f),
+                            0.08f, 0.052f, "", "", markStrokeTag
                         )
                         EditorToolMode.FORM_CIRCLE_MARK -> latestAddAnnotation(
                             AnnotationType.SHAPE_BOX,
                             (xNorm - 0.045f).coerceIn(0.01f, 0.88f),
                             (yNorm - 0.024f).coerceIn(0.01f, 0.92f),
-                            0.09f, 0.048f, "", "", "sw:4.5"
+                            0.09f, 0.048f, "", "", markStrokeTag
                         )
                         EditorToolMode.FORM_LINE_MARK -> latestAddAnnotation(
                             AnnotationType.UNDERLINE,
                             (xNorm - 0.14f).coerceIn(0.01f, 0.70f),
                             (yNorm - 0.01f).coerceIn(0.01f, 0.95f),
-                            0.28f, 0.022f, "", "", "sw:5.5"
+                            0.28f, 0.022f, "", "", markStrokeTag
                         )
+                        EditorToolMode.FORM_DATE -> {
+                            val todayStr = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
+                            latestAddAnnotation(
+                                AnnotationType.FORM_FIELD,
+                                (xNorm - 0.10f).coerceIn(0.01f, 0.72f),
+                                (yNorm - 0.018f).coerceIn(0.01f, 0.94f),
+                                0.24f, 0.038f, "", todayStr,
+                                PdfTextStyleMeta(
+                                    fontFamily = "SANS",
+                                    fontSizeSp = (9f + latestStrokeWidth * 0.9f).coerceIn(11f, 18f),
+                                    isBold = false
+                                ).toJson()
+                            )
+                        }
                         else -> Unit
                     }
                 }
@@ -583,18 +613,24 @@ fun InteractiveAnnotationCanvasOverlay(
                         }
                     }
                     AnnotationType.SIGNATURE -> {
-                        if (ann.extraPathOrLabel.isBlank()) {
-                            val pts = PdfCoreEngine.parseNormalizedPoints(ann.strokePointsJson)
-                            if (pts.size >= 2) {
-                                val path = Path().apply {
-                                    moveTo(pts[0].first * w, pts[0].second * h)
-                                    for (i in 1 until pts.size) lineTo(pts[i].first * w, pts[i].second * h)
+                        val isImageSig = ann.extraPathOrLabel.isNotBlank() && !ann.extraPathOrLabel.startsWith("sw:")
+                        if (!isImageSig) {
+                            val sigStrokeW = if (ann.extraPathOrLabel.startsWith("sw:")) {
+                                ann.extraPathOrLabel.removePrefix("sw:").toFloatOrNull()?.coerceIn(2.5f, 12f) ?: 5.5f
+                            } else 5.5f
+                            val allStrokes = PdfCoreEngine.parseNormalizedStrokes(ann.strokePointsJson)
+                            allStrokes.forEach { pts ->
+                                if (pts.size >= 2) {
+                                    val path = Path().apply {
+                                        moveTo(pts[0].first * w, pts[0].second * h)
+                                        for (i in 1 until pts.size) lineTo(pts[i].first * w, pts[i].second * h)
+                                    }
+                                    drawPath(
+                                        path = path,
+                                        color = solidColor,
+                                        style = Stroke(width = sigStrokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                    )
                                 }
-                                drawPath(
-                                    path = path,
-                                    color = solidColor,
-                                    style = Stroke(width = 5.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                                )
                             }
                         }
                     }
@@ -698,8 +734,9 @@ fun InteractiveAnnotationCanvasOverlay(
         // Interactive Direct In-Place Object Layer (Inline PDF Text Edit, Form Fill, Text Box, Sticky Note, Stamp, Image, Signature)
         annotations.forEach { ann ->
             val type = AnnotationType.entries.firstOrNull { it.name == ann.type } ?: return@forEach
-            val isImageSignature = type == AnnotationType.SIGNATURE && ann.extraPathOrLabel.isNotBlank()
-            val isVectorSignature = type == AnnotationType.SIGNATURE && ann.extraPathOrLabel.isBlank()
+            val isImageSignature = type == AnnotationType.SIGNATURE &&
+                ann.extraPathOrLabel.isNotBlank() && !ann.extraPathOrLabel.startsWith("sw:")
+            val isVectorSignature = type == AnnotationType.SIGNATURE && !isImageSignature
             val isObjectLayer = type in setOf(
                 AnnotationType.EDIT_TEXT,
                 AnnotationType.FORM_FIELD,
@@ -743,10 +780,12 @@ fun InteractiveAnnotationCanvasOverlay(
                                 liveDy = 0f
                                 if (abs(dxNorm) > 0.002f || abs(dyNorm) > 0.002f) {
                                     val movedStroke = if (isVectorSignature && ann.strokePointsJson.isNotBlank()) {
-                                        val shifted = PdfCoreEngine.parseNormalizedPoints(ann.strokePointsJson).map { (px, py) ->
-                                            (px + dxNorm).coerceIn(0f, 1f) to (py + dyNorm).coerceIn(0f, 1f)
+                                        val shifted = PdfCoreEngine.parseNormalizedStrokes(ann.strokePointsJson).map { stroke ->
+                                            stroke.map { (px, py) ->
+                                                (px + dxNorm).coerceIn(0f, 1f) to (py + dyNorm).coerceIn(0f, 1f)
+                                            }
                                         }
-                                        PdfCoreEngine.serializeNormalizedPoints(shifted)
+                                        PdfCoreEngine.serializeNormalizedStrokes(shifted)
                                     } else {
                                         ann.strokePointsJson
                                     }
@@ -1182,10 +1221,10 @@ fun FoxitTextEditDialog(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    label = { Text(if (isFormMode) "Form Entry (Matches PDF Font)" else "PDF Text (English / हिन्दी)") },
+                    label = { Text(if (isFormMode) "Form Entry" else "PDF Text") },
                     minLines = 2,
                     maxLines = 5,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1295,7 +1334,8 @@ fun FoxitTextEditDialog(
             }
         },
         confirmButton = {
-            Button(
+            FolioDialogConfirmButton(
+                text = "Apply",
                 enabled = text.isNotBlank(),
                 onClick = {
                     onConfirm(
@@ -1310,11 +1350,9 @@ fun FoxitTextEditDialog(
                         inkColorArgb
                     )
                 }
-            ) {
-                Text("Apply to PDF")
-            }
+            )
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
     )
 }
 
@@ -1322,100 +1360,440 @@ fun FoxitTextEditDialog(
 fun SignaturePadDialog(
     tapX: Float,
     tapY: Float,
+    isInitials: Boolean = false,
+    initialColorArgb: Long = 0xFF1B2A4AL,
     onDismiss: () -> Unit,
     onPickSignatureImage: () -> Unit,
-    onSaveSignature: (strokeJson: String, boxX: Float, boxY: Float, boxW: Float, boxH: Float, colorArgb: Long) -> Unit
+    onPlaceVectorSignature: (
+        strokeJson: String,
+        localPresetJson: String?,
+        boxX: Float,
+        boxY: Float,
+        boxW: Float,
+        boxH: Float,
+        colorArgb: Long,
+        strokeWidthTag: String
+    ) -> Unit,
+    onPlaceTypedSignature: (
+        typedText: String,
+        styleMetaJson: String,
+        localPresetJson: String?,
+        boxX: Float,
+        boxY: Float,
+        boxW: Float,
+        boxH: Float,
+        colorArgb: Long
+    ) -> Unit
 ) {
-    val strokes = remember { mutableStateListOf<Offset>() }
-    var sigColor by remember { mutableLongStateOf(0xFF1B2A4AL) }
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Draw, 1 = Type, 2 = Photo
+    val completedStrokes = remember { mutableStateListOf<List<Offset>>() }
+    val activeStroke = remember { mutableStateListOf<Offset>() }
+    var sigColor by remember { mutableLongStateOf(initialColorArgb or 0xFF000000L) }
+    var penThickness by remember { mutableFloatStateOf(6f) } // 4f Fine, 6f Medium, 9f Bold
+    var typedText by remember { mutableStateOf("") }
+    var typedStyleIndex by remember { mutableIntStateOf(0) } // 0 Calligraphy, 1 Classic, 2 Clean
+    var saveForReuse by remember { mutableStateOf(true) }
+
+    val hasVectorDrawing = completedStrokes.any { it.size >= 2 }
+    val canPlace = when (activeTab) {
+        0 -> hasVectorDrawing
+        1 -> typedText.trim().isNotEmpty()
+        else -> false
+    }
+    val accent = MaterialTheme.colorScheme.primary
+    val titleText = if (isInitials) "Add Initials" else "Add Signature"
 
     FolioAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Fill & Sign") },
+        title = { Text(titleText) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onPickSignatureImage,
-                    modifier = Modifier.fillMaxWidth().testTag("import_signature_image_button")
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                // Mode Tabs: Draw | Type | Photo
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Import Signature Photo (Auto-Transparent)")
-                }
-
-                Text("Or draw your signature below:", style = MaterialTheme.typography.labelMedium)
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    listOf("Navy" to 0xFF1B2A4AL, "Black" to 0xFF111111L, "Blue" to 0xFF1D4ED8L).forEach { (lbl, col) ->
-                        FilterChip(
-                            selected = sigColor == col,
-                            onClick = { sigColor = col },
-                            label = { Text(lbl, fontSize = 11.sp) }
-                        )
-                    }
-                }
-
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.White)
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
-                ) {
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectDragGestures(
-                                    onDragStart = { strokes.add(it) },
-                                    onDrag = { change, _ -> change.consume(); strokes.add(change.position) }
+                    listOf("Draw", "Type", "Photo").forEachIndexed { idx, label ->
+                        val selected = activeTab == idx
+                        Surface(
+                            onClick = { activeTab = idx },
+                            shape = FolioDialogInputShape,
+                            color = if (selected) accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) accent else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("sig_tab_${label.lowercase()}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            ) {
+                                Text(
+                                    label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) accent else MaterialTheme.colorScheme.onSurface
                                 )
                             }
-                    ) {
-                        if (strokes.size >= 2) {
-                            val p = Path().apply {
-                                moveTo(strokes[0].x, strokes[0].y)
-                                for (i in 1 until strokes.size) lineTo(strokes[i].x, strokes[i].y)
-                            }
-                            drawPath(p, Color(sigColor.toInt()), style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    TextButton(onClick = { strokes.clear() }) { Text("Clear Pad") }
+
+                // 8-color Ink Selector (for Draw & Type)
+                if (activeTab != 2) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FILL_SIGN_INK_COLORS.forEach { (name, argb) ->
+                            val selected = (sigColor or 0xFF000000L) == argb
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) accent else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = CircleShape
+                                    )
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb.toInt()))
+                                    .clickable { sigColor = argb }
+                                    .testTag("sig_color_${name.lowercase().replace(' ', '_')}")
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = name,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when (activeTab) {
+                    0 -> {
+                        // Pen thickness chips
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Pen:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            listOf("Fine" to 3.8f, "Medium" to 6f, "Bold" to 9f).forEach { (lbl, w) ->
+                                val selected = abs(penThickness - w) < 0.8f
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { penThickness = w },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+
+                        // Multi-stroke drawing pad
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(164.dp)
+                                .clip(FolioDialogInputShape)
+                                .background(Color.White)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, FolioDialogInputShape)
+                        ) {
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        detectDragGestures(
+                                            onDragStart = { start ->
+                                                activeStroke.clear()
+                                                activeStroke.add(start)
+                                            },
+                                            onDrag = { change, _ ->
+                                                change.consume()
+                                                activeStroke.add(change.position)
+                                            },
+                                            onDragEnd = {
+                                                if (activeStroke.size >= 2) {
+                                                    completedStrokes.add(activeStroke.toList())
+                                                }
+                                                activeStroke.clear()
+                                            },
+                                            onDragCancel = {
+                                                activeStroke.clear()
+                                            }
+                                        )
+                                    }
+                            ) {
+                                // Subtle signature baseline guide
+                                val baselineY = size.height * 0.78f
+                                drawLine(
+                                    color = Color(0xFFE2E8F0),
+                                    start = Offset(20f, baselineY),
+                                    end = Offset(size.width - 20f, baselineY),
+                                    strokeWidth = 2f
+                                )
+                                val drawList: List<List<Offset>> = completedStrokes + listOf(activeStroke.toList())
+                                drawList.forEach { pts ->
+                                    if (pts.size >= 2) {
+                                        val p = Path().apply {
+                                            moveTo(pts[0].x, pts[0].y)
+                                            for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
+                                        }
+                                        drawPath(
+                                            path = p,
+                                            color = Color(sigColor.toInt()),
+                                            style = Stroke(width = penThickness, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                        )
+                                    }
+                                }
+                            }
+                            if (!hasVectorDrawing && activeStroke.isEmpty()) {
+                                Text(
+                                    text = if (isInitials) "Draw initials here" else "Sign here (multi-stroke supported)",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.align(Alignment.Center)
+                                )
+                            }
+                        }
+
+                        Row(
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    if (completedStrokes.isNotEmpty()) {
+                                        completedStrokes.removeAt(completedStrokes.lastIndex)
+                                    }
+                                },
+                                enabled = completedStrokes.isNotEmpty()
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Undo")
+                            }
+                            TextButton(
+                                onClick = {
+                                    completedStrokes.clear()
+                                    activeStroke.clear()
+                                },
+                                enabled = hasVectorDrawing
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        OutlinedTextField(
+                            value = typedText,
+                            onValueChange = { typedText = it },
+                            label = { Text(if (isInitials) "Type initials" else "Type full name") },
+                            placeholder = {
+                                Text(
+                                    if (isInitials) "e.g. M.K." else "e.g. Manish Kumar",
+                                    fontStyle = FontStyle.Italic
+                                )
+                            },
+                            singleLine = true,
+                            shape = FolioDialogInputShape,
+                            colors = folioDialogTextFieldColors(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sig_type_input")
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf("Calligraphy", "Classic", "Clean").forEachIndexed { idx, lbl ->
+                                FilterChip(
+                                    selected = typedStyleIndex == idx,
+                                    onClick = { typedStyleIndex = idx },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                        val previewFf = when (typedStyleIndex) {
+                            0 -> FontFamily.Serif
+                            1 -> FontFamily.Monospace
+                            else -> FontFamily.SansSerif
+                        }
+                        val previewItalic = typedStyleIndex != 2
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(72.dp)
+                                .clip(FolioDialogInputShape)
+                                .background(Color.White)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, FolioDialogInputShape)
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            Text(
+                                text = typedText.ifBlank { if (isInitials) "M.K." else "Your Signature" },
+                                color = if (typedText.isBlank()) Color(0xFF94A3B8) else Color(sigColor.toInt()),
+                                fontFamily = previewFf,
+                                fontStyle = if (previewItalic) FontStyle.Italic else FontStyle.Normal,
+                                fontWeight = if (typedStyleIndex == 0) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = if (isInitials) 26.sp else 24.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    else -> {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Pick a photo of your handwritten signature on white paper. FolioPDF removes the background automatically so only clean ink is placed on the PDF.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = onPickSignatureImage,
+                                shape = FolioDialogInputShape,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("import_signature_image_button")
+                            ) {
+                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Choose Signature Photo")
+                            }
+                        }
+                    }
+                }
+
+                if (activeTab != 2) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (isInitials) "Save initials for 1-tap reuse" else "Save signature for 1-tap reuse",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = saveForReuse,
+                            onCheckedChange = { saveForReuse = it }
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
-            Button(
-                enabled = strokes.size >= 2,
-                onClick = {
-                    val minX = strokes.minOf { it.x }
-                    val minY = strokes.minOf { it.y }
-                    val spanX = (strokes.maxOf { it.x } - minX).coerceAtLeast(40f)
-                    val spanY = (strokes.maxOf { it.y } - minY).coerceAtLeast(30f)
-                    val boxW = 0.34f
-                    val boxH = 0.12f
-                    val startX = (tapX - boxW / 2f).coerceIn(0.03f, 1f - boxW - 0.02f)
-                    val startY = (tapY - boxH / 2f).coerceIn(0.03f, 1f - boxH - 0.02f)
-                    val norm = strokes.map { pt ->
-                        (startX + ((pt.x - minX) / spanX) * boxW) to (startY + ((pt.y - minY) / spanY) * boxH)
+            if (activeTab != 2) {
+                FolioDialogConfirmButton(
+                    text = "Place",
+                    enabled = canPlace,
+                    onClick = {
+                        val boxW = if (isInitials) 0.16f else 0.34f
+                        val boxH = if (isInitials) 0.075f else 0.12f
+                        val startX = (tapX - boxW / 2f).coerceIn(0.03f, 1f - boxW - 0.02f)
+                        val startY = (tapY - boxH / 2f).coerceIn(0.03f, 1f - boxH - 0.02f)
+
+                        if (activeTab == 0) {
+                            val validStrokes = completedStrokes.filter { it.size >= 2 }
+                            val allPts = validStrokes.flatten()
+                            val minX = allPts.minOf { it.x }
+                            val minY = allPts.minOf { it.y }
+                            val spanX = (allPts.maxOf { it.x } - minX).coerceAtLeast(36f)
+                            val spanY = (allPts.maxOf { it.y } - minY).coerceAtLeast(24f)
+
+                            val pageStrokes = validStrokes.map { stroke ->
+                                stroke.map { pt ->
+                                    (startX + ((pt.x - minX) / spanX) * boxW) to (startY + ((pt.y - minY) / spanY) * boxH)
+                                }
+                            }
+                            val localStrokes = validStrokes.map { stroke ->
+                                stroke.map { pt ->
+                                    ((pt.x - minX) / spanX).coerceIn(0f, 1f) to ((pt.y - minY) / spanY).coerceIn(0f, 1f)
+                                }
+                            }
+                            val presetJson = if (saveForReuse) {
+                                JSONObject().apply {
+                                    put("kind", "vector")
+                                    put("strokes", PdfCoreEngine.serializeNormalizedStrokes(localStrokes))
+                                    put("sw", penThickness.toDouble())
+                                }.toString()
+                            } else null
+
+                            onPlaceVectorSignature(
+                                PdfCoreEngine.serializeNormalizedStrokes(pageStrokes),
+                                presetJson,
+                                startX,
+                                startY,
+                                boxW,
+                                boxH,
+                                sigColor,
+                                "sw:$penThickness"
+                            )
+                        } else {
+                            val cleanText = typedText.trim()
+                            val fontKey = when (typedStyleIndex) {
+                                0 -> "SERIF"
+                                1 -> "MONO"
+                                else -> "SANS"
+                            }
+                            val isItalic = typedStyleIndex != 2
+                            val isBold = typedStyleIndex == 0
+                            val styleJson = PdfTextStyleMeta(
+                                fontFamily = fontKey,
+                                fontSizeSp = if (isInitials) 18f else 20f,
+                                isBold = isBold,
+                                isItalic = isItalic,
+                                coverBackground = false
+                            ).toJson()
+                            val presetJson = if (saveForReuse) {
+                                JSONObject().apply {
+                                    put("kind", "typed")
+                                    put("text", cleanText)
+                                    put("font", fontKey)
+                                    put("italic", isItalic)
+                                    put("bold", isBold)
+                                }.toString()
+                            } else null
+
+                            onPlaceTypedSignature(
+                                cleanText,
+                                styleJson,
+                                presetJson,
+                                startX,
+                                startY,
+                                if (isInitials) 0.18f else 0.36f,
+                                0.055f,
+                                sigColor
+                            )
+                        }
                     }
-                    onSaveSignature(
-                        PdfCoreEngine.serializeNormalizedPoints(norm),
-                        startX,
-                        startY,
-                        boxW,
-                        boxH,
-                        sigColor
-                    )
-                }
-            ) {
-                Text("Place Signature")
+                )
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
     )
 }
 
@@ -1440,51 +1818,142 @@ fun SmartRedactDialog(
                     onValueChange = { keyword = it },
                     label = { Text("Optional keyword or name to redact") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
                     colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            Button(
-                shape = RoundedCornerShape(12.dp),
+            FolioDialogConfirmButton(
+                text = "Redact",
                 onClick = { onRunSmartRedact(keyword) }
-            ) {
-                Text("Auto-Redact Page")
-            }
+            )
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
     )
 }
 
 @Composable
 fun QuickStampPickerDialog(
+    initialColorArgb: Long = 0xFFDC2626L,
     onDismiss: () -> Unit,
-    onPickStamp: (String) -> Unit
+    onPickStamp: (stampText: String, colorArgb: Long) -> Unit
 ) {
     val stamps = listOf("APPROVED", "CONFIDENTIAL", "REVIEWED", "DRAFT", "FINAL", "PAID", "VERIFIED", "SIGNED")
+    val stampColors = listOf(
+        "Crimson" to 0xFFDC2626L,
+        "Green" to 0xFF15803DL,
+        "Blue" to 0xFF1D4ED8L,
+        "Navy" to 0xFF1B2A4AL,
+        "Purple" to 0xFF6D28D9L,
+        "Black" to 0xFF18181BL
+    )
+    var selectedColor by remember { mutableLongStateOf(initialColorArgb or 0xFF000000L) }
+    var includeDate by remember { mutableStateOf(false) }
+    var customStamp by remember { mutableStateOf("") }
+    val todayShort = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date()) }
+    val accent = MaterialTheme.colorScheme.primary
+
+    fun formatStamp(base: String): String =
+        if (includeDate) "${base.trim().uppercase()} · $todayShort" else base.trim().uppercase()
+
     FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Stamps") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                stamps.chunked(2).forEach { pair ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        pair.forEach { stamp ->
-                            OutlinedButton(
-                                onClick = { onPickStamp(stamp) },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Color:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        stampColors.forEach { (name, argb) ->
+                            val sel = (selectedColor or 0xFF000000L) == argb
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = if (sel) 2.5.dp else 1.dp,
+                                        color = if (sel) accent else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = CircleShape
+                                    )
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb.toInt()))
+                                    .clickable { selectedColor = argb }
+                                    .testTag("stamp_color_${name.lowercase()}")
                             ) {
-                                Text(stamp, fontWeight = FontWeight.Bold)
+                                if (sel) {
+                                    Icon(Icons.Default.Check, contentDescription = name, tint = Color.White, modifier = Modifier.size(13.dp))
+                                }
                             }
                         }
                     }
                 }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Include today's date ($todayShort)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = includeDate, onCheckedChange = { includeDate = it })
+                }
+
+                val tintColor = Color(selectedColor.toInt())
+                stamps.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        pair.forEach { stamp ->
+                            OutlinedButton(
+                                onClick = { onPickStamp(formatStamp(stamp), selectedColor) },
+                                shape = FolioDialogInputShape,
+                                border = BorderStroke(1.2.dp, tintColor.copy(alpha = 0.7f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    stamp,
+                                    color = tintColor,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = customStamp,
+                    onValueChange = { customStamp = it },
+                    label = { Text("Custom stamp") },
+                    placeholder = { Text("e.g. URGENT, RECEIVED", fontStyle = FontStyle.Italic) },
+                    singleLine = true,
+                    shape = FolioDialogInputShape,
+                    colors = folioDialogTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        confirmButton = {
+            if (customStamp.isNotBlank()) {
+                FolioDialogConfirmButton(
+                    text = "Place",
+                    onClick = { onPickStamp(formatStamp(customStamp), selectedColor) }
+                )
+            }
+        },
+        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
     )
 }

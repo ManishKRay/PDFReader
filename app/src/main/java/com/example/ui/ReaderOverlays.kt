@@ -24,16 +24,25 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Abc
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.BorderColor
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Abc
+import androidx.compose.material.icons.filled.FormatStrikethrough
+import androidx.compose.material.icons.filled.FormatUnderlined
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
@@ -41,7 +50,6 @@ import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.ViewStream
 import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -49,7 +57,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -174,7 +181,7 @@ internal fun WholeViewTranslatedReader(
     colorFilterMode: PdfColorFilterMode,
     nightWarmth: Float,
     onSelectLanguage: (SupportedLanguage) -> Unit,
-    onTranslateAllPages: () -> Unit,
+    onEnsurePageTranslated: (Int) -> Unit,
     onCloseTranslatedView: () -> Unit,
     onVisiblePageChanged: (Int) -> Unit,
     onWordTap: (String) -> Unit
@@ -233,15 +240,6 @@ internal fun WholeViewTranslatedReader(
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                if (activeDoc.pageCount > 1 && !readerState.isTranslatingAllPages) {
-                    TextButton(
-                        onClick = onTranslateAllPages,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.testTag("translate_all_pages_button")
-                    ) {
-                        Text("All Pages", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
                 OutlinedButton(
                     onClick = onCloseTranslatedView,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -252,7 +250,7 @@ internal fun WholeViewTranslatedReader(
             }
         }
 
-        if (readerState.isTranslatingWholeView || readerState.isTranslatingAllPages) {
+        if (readerState.isTranslatingWholeView) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -286,6 +284,9 @@ internal fun WholeViewTranslatedReader(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(activeDoc.pageCount.coerceAtLeast(1), key = { it }) { pageIdx ->
+                LaunchedEffect(activeDoc.id, pageIdx, activeLang) {
+                    onEnsurePageTranslated(pageIdx)
+                }
                 val translatedText = readerState.translatedPages[pageIdx]
                 val cardBg = when {
                     isAmoled -> Color.Black
@@ -657,9 +658,194 @@ internal fun DualPdfPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            FolioDialogCancelButton(text = "Close", onClick = onDismiss)
         }
     )
+}
+
+/**
+ * Floating Adobe-inspired Word Selection Action Menu shown when a word is selected
+ * (long-pressed) on a PDF page. Uses FolioPDF's crisp solid 8dp dialog surface.
+ */
+@Composable
+internal fun PdfWordSelectionActionMenu(
+    selectedWord: String,
+    onComment: () -> Unit,
+    onHighlight: () -> Unit,
+    onUnderline: () -> Unit,
+    onStrikethrough: () -> Unit,
+    onEditText: () -> Unit,
+    onCopyText: () -> Unit,
+    onReadAloudFromWord: () -> Unit,
+    onDefine: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .width(236.dp)
+            .testTag("pdf_word_action_menu"),
+        shape = FolioDialogShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 18.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Selected word pill header + quick dismiss
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 2.dp)
+            ) {
+                Text(
+                    text = "“$selectedWord”",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(30.dp).testTag("word_menu_dismiss_button")
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Close menu",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            // Quick markup toolbar row: Comment, Highlight, Underline, Strikethrough
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onComment,
+                    modifier = Modifier.size(44.dp).testTag("word_menu_comment_button")
+                ) {
+                    Icon(
+                        Icons.Default.ChatBubbleOutline,
+                        contentDescription = "Add comment",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onHighlight,
+                    modifier = Modifier.size(44.dp).testTag("word_menu_highlight_button")
+                ) {
+                    Icon(
+                        Icons.Default.BorderColor,
+                        contentDescription = "Highlight word",
+                        tint = Color(0xFFFACC15),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onUnderline,
+                    modifier = Modifier.size(44.dp).testTag("word_menu_underline_button")
+                ) {
+                    Icon(
+                        Icons.Default.FormatUnderlined,
+                        contentDescription = "Underline word",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onStrikethrough,
+                    modifier = Modifier.size(44.dp).testTag("word_menu_strike_button")
+                ) {
+                    Icon(
+                        Icons.Default.FormatStrikethrough,
+                        contentDescription = "Strikethrough word",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Action List: Edit text, Copy text, Read aloud (starting from this word), Define
+            WordActionMenuRow(
+                icon = Icons.Default.Edit,
+                label = "Edit text",
+                onClick = onEditText,
+                testTag = "word_menu_edit_text"
+            )
+            WordActionMenuRow(
+                icon = Icons.Default.ContentCopy,
+                label = "Copy text",
+                onClick = onCopyText,
+                testTag = "word_menu_copy_text"
+            )
+            WordActionMenuRow(
+                icon = Icons.Default.Headphones,
+                label = "Read aloud",
+                iconTint = MaterialTheme.colorScheme.primary,
+                textColor = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                onClick = onReadAloudFromWord,
+                testTag = "word_menu_read_aloud"
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            WordActionMenuRow(
+                icon = Icons.AutoMirrored.Filled.MenuBook,
+                label = "Define",
+                onClick = onDefine,
+                testTag = "word_menu_define"
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun WordActionMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    testTag: String,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface,
+    textColor: Color = MaterialTheme.colorScheme.onSurface,
+    fontWeight: FontWeight = FontWeight.Normal
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = fontWeight,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -667,82 +853,102 @@ internal fun DictionaryPopupCard(
     lookup: WordLookupState,
     languageLabel: String,
     onSpeak: () -> Unit,
+    onReadAloudFromWord: () -> Unit,
     onSaveWord: () -> Unit,
     onOpenVocabulary: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Card(
+    Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("dictionary_popup_card"),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
-        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+        shape = FolioDialogShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 20.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(lookup.word, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    lookup.word,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
                 Spacer(Modifier.width(8.dp))
                 Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = RoundedCornerShape(6.dp)
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
                     Text(
                         text = lookup.partOfSpeech,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onSpeak, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onSpeak, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce word", tint = MaterialTheme.colorScheme.primary)
                 }
-                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Dismiss dictionary")
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Dismiss dictionary", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Text(
                 "$languageLabel: ${lookup.translatedMeaning}",
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.secondary
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary
             )
             Text(
                 "English: ${lookup.englishMeaning}",
-                style = MaterialTheme.typography.bodyMedium
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
             )
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(4.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                if (lookup.isAiEnriching) {
+                OutlinedButton(
+                    onClick = onReadAloudFromWord,
+                    shape = CircleShape,
+                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.outline),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("dictionary_read_aloud_from_word_button")
+                ) {
+                    Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Read aloud", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.weight(1f))
+                if (lookup.isLoading) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text(
-                        "Looking up…",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
-                    )
                 } else if (!lookup.isSavedInVocabulary) {
-                    FilledTonalButton(
+                    Button(
                         onClick = onSaveWord,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("save_word_to_vocabulary_button")
                     ) {
                         Icon(Icons.Default.BookmarkAdd, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Save")
+                        Spacer(Modifier.width(5.dp))
+                        Text("Save", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     }
-                    Spacer(Modifier.weight(1f))
                 } else {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             Icons.Default.Check,
@@ -753,17 +959,16 @@ internal fun DictionaryPopupCard(
                         Text(
                             "Saved",
                             style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
-                TextButton(
+                IconButton(
                     onClick = onOpenVocabulary,
-                    modifier = Modifier.testTag("open_vocabulary_from_popup_button")
+                    modifier = Modifier.size(36.dp).testTag("open_vocabulary_from_popup_button")
                 ) {
-                    Icon(Icons.Default.Abc, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Vocabulary")
+                    Icon(Icons.Default.Abc, contentDescription = "Open Vocabulary", tint = MaterialTheme.colorScheme.onSurface)
                 }
             }
         }

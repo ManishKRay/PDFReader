@@ -6,10 +6,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.ai.ExtractedKeyWord
 import com.example.ai.OnDeviceTranslator
-import com.example.ai.PdfAiService
-import com.example.ai.isFirebaseInitialized
 import com.example.audio.AudiobookController
 import com.example.audio.AudiobookState
 import com.example.audio.VoiceNoteRecorder
@@ -17,7 +14,6 @@ import com.example.data.AnnotationEntity
 import com.example.data.AnnotationType
 import com.example.data.AppDatabase
 import com.example.data.BookmarkEntity
-import com.example.data.ChatMessageEntity
 import com.example.data.DocFormat
 import com.example.data.DocumentEntity
 import com.example.data.FolioRepository
@@ -40,7 +36,6 @@ import com.example.engine.DriveSyncedAnnotation
 import com.example.engine.GoogleDriveEngine
 import com.example.engine.OnlineDictionaryEngine
 import com.example.engine.PageOrganizerItem
-import com.example.engine.PdfCompareSummary
 import com.example.engine.PdfConverterTools
 import com.example.engine.PdfCoreEngine
 import com.example.engine.PdfFontManager
@@ -88,6 +83,8 @@ enum class LibraryFilter(val label: String) {
 
 data class GoogleDriveUiState(
     val isConnected: Boolean = false,
+    val activeAccountEmail: String = "",
+    val activeAccountName: String = "",
     val items: List<DriveItem> = emptyList(),
     val breadcrumbs: List<DriveBreadcrumb> = listOf(DriveBreadcrumb("root", "My Drive")),
     val isLoading: Boolean = false,
@@ -112,8 +109,10 @@ enum class EditorToolMode(val label: String) {
     FORM_CROSS("Cross"),
     FORM_CHECK("Check"),
     FORM_DOT("Dot"),
+    FORM_OVAL_MARK("Circle"),
     FORM_CIRCLE_MARK("Box"),
     FORM_LINE_MARK("Line"),
+    FORM_DATE("Date"),
     SIGNATURE("Sign"),
     IMAGE("Add Photo"),
     HIGHLIGHT("Highlight"),
@@ -132,15 +131,6 @@ enum class EditorToolMode(val label: String) {
     VOICE_NOTE("Voice")
 }
 
-sealed interface AiPanelState {
-    data object Idle : AiPanelState
-    data object Loading : AiPanelState
-    data class Streaming(val title: String, val text: String) : AiPanelState
-    data class Success(val title: String, val text: String) : AiPanelState
-    data class Keywords(val items: List<ExtractedKeyWord>) : AiPanelState
-    data class Error(val message: String) : AiPanelState
-}
-
 data class WordLookupState(
     val word: String,
     val partOfSpeech: String,
@@ -150,7 +140,7 @@ data class WordLookupState(
     val topicTag: String = "",
     val sourceDocumentTitle: String = "",
     val isSavedInVocabulary: Boolean = false,
-    val isAiEnriching: Boolean = false
+    val isLoading: Boolean = false
 )
 
 data class ReaderUiState(
@@ -163,7 +153,6 @@ data class ReaderUiState(
     val isDoublePageBookView: Boolean = false,
     val isReflowMode: Boolean = false,
     val isAutoScrolling: Boolean = false,
-    val isOcrRunning: Boolean = false,
     val isTapVocabEnabled: Boolean = true,
     val activeToolSection: ReaderToolSection = ReaderToolSection.NONE,
     val activeTool: EditorToolMode = EditorToolMode.NONE,
@@ -182,12 +171,12 @@ data class ReaderUiState(
     val pageWordBoxesByPage: Map<Int, List<WordBoundingBox>> = emptyMap(),
     val selectedWordBox: WordBoundingBox? = null,
     val selectedWordPageIndex: Int? = null,
+    val showWordActionMenu: Boolean = false,
     val isWholeViewTranslated: Boolean = false,
     val isTranslatingWholeView: Boolean = false,
     val wholeViewTranslationLanguage: SupportedLanguage? = null,
     val translatedPages: Map<Int, String> = emptyMap(),
     val translatedOverlayBlocks: Map<Int, List<TranslatedTextBlock>> = emptyMap(),
-    val isTranslatingAllPages: Boolean = false,
     val translationProgressLabel: String = "",
     val isRecordingVoiceNote: Boolean = false,
     val playingVoiceNoteId: Long? = null,
@@ -202,7 +191,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(appContext)
     private val repository = FolioRepository(db)
     val settingsRepo = SettingsRepository(appContext)
-    private val aiService = PdfAiService()
     val audiobookController = AudiobookController(appContext)
     private val voiceNoteRecorder = VoiceNoteRecorder(appContext)
     private val wordBoxCache = mutableMapOf<Pair<Long, Int>, List<WordBoundingBox>>()
@@ -273,13 +261,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     val activeVoiceNotes: StateFlow<List<VoiceNoteEntity>> = _activeDocIdFlow
         .flatMapLatest { id -> if (id != null) repository.observeVoiceNotes(id) else flowOf(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val activeChatMessages: StateFlow<List<ChatMessageEntity>> = _activeDocIdFlow
-        .flatMapLatest { id -> if (id != null) repository.observeChatMessages(id) else flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    private val _aiPanelState = MutableStateFlow<AiPanelState>(AiPanelState.Idle)
-    val aiPanelState: StateFlow<AiPanelState> = _aiPanelState.asStateFlow()
 
     private val _wordLookup = MutableStateFlow<WordLookupState?>(null)
     val wordLookup: StateFlow<WordLookupState?> = _wordLookup.asStateFlow()
@@ -767,7 +748,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 translatingPageKeys.remove(key)
                 val stillTranslating = translatingPageKeys.any { it.first == docId && it.second == lang.code }
-                if (!stillTranslating && !_readerState.value.isTranslatingAllPages) {
+                if (!stillTranslating) {
                     _readerState.update { it.copy(isTranslatingWholeView = false, translationProgressLabel = "") }
                 }
             }
@@ -915,43 +896,24 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun onPdfPageTap(pageIndex: Int, xNorm: Float, yNorm: Float) {
         viewModelScope.launch {
             val rs = _readerState.value
+            if (rs.showWordActionMenu) {
+                _readerState.update {
+                    it.copy(
+                        showWordActionMenu = false,
+                        selectedWordBox = null,
+                        selectedWordPageIndex = null
+                    )
+                }
+                return@launch
+            }
             if (!rs.isTapVocabEnabled || rs.activeToolSection != ReaderToolSection.NONE || rs.activeTool != EditorToolMode.NONE) return@launch
-            val docId = rs.activeDocId ?: return@launch
-            val targetBmp = rs.pageBitmaps[pageIndex] ?: rs.currentPageBitmap ?: return@launch
-            val cacheKey = docId to pageIndex
-            var boxes = wordBoxCache[cacheKey].orEmpty()
-            if (boxes.isEmpty()) {
-                boxes = PdfCoreEngine.detectWordBoundingBoxes(targetBmp)
-                wordBoxCache[cacheKey] = boxes
-                _readerState.update { it.copy(pageWordBoxes = boxes) }
-            }
-
-            // 1. Exact hit with comfortable finger padding
-            val padX = 0.018f
-            val padY = 0.016f
-            val exactHit = boxes.firstOrNull { b ->
-                xNorm in (b.leftNorm - padX)..(b.rightNorm + padX) &&
-                    yNorm in (b.topNorm - padY)..(b.bottomNorm + padY)
-            }
-
-            // 2. Nearest word within touch tolerance if user tapped slightly beside a word
-            val hit = exactHit ?: boxes.minByOrNull { b ->
-                val cx = (b.leftNorm + b.rightNorm) / 2f
-                val cy = (b.topNorm + b.bottomNorm) / 2f
-                val dx = (xNorm - cx) * 0.7f
-                val dy = (yNorm - cy) * 1.4f
-                dx * dx + dy * dy
-            }?.takeIf { b ->
-                val cx = (b.leftNorm + b.rightNorm) / 2f
-                val cy = (b.topNorm + b.bottomNorm) / 2f
-                kotlin.math.abs(xNorm - cx) <= 0.09f && kotlin.math.abs(yNorm - cy) <= 0.038f
-            }
-
+            val hit = findWordBoxNear(pageIndex, xNorm, yNorm)
             if (hit != null) {
                 _readerState.update {
                     it.copy(
                         selectedWordBox = hit,
-                        selectedWordPageIndex = pageIndex
+                        selectedWordPageIndex = pageIndex,
+                        showWordActionMenu = false
                     )
                 }
                 lookupTappedWord(hit.word)
@@ -959,12 +921,81 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 _readerState.update {
                     it.copy(
                         selectedWordBox = null,
-                        selectedWordPageIndex = null
+                        selectedWordPageIndex = null,
+                        showWordActionMenu = false
                     )
                 }
                 _wordLookup.value = null
             }
         }
+    }
+
+    /**
+     * Long-pressing any word in a PDF selects that word and opens the floating Word Action Menu
+     * (Highlight / Underline / Strikethrough / Comment / Edit text / Copy text / Read aloud from here / Define).
+     */
+    fun onPdfWordLongPress(pageIndex: Int, xNorm: Float, yNorm: Float) {
+        viewModelScope.launch {
+            val rs = _readerState.value
+            if (rs.activeToolSection != ReaderToolSection.NONE || rs.activeTool != EditorToolMode.NONE) return@launch
+            val hit = findWordBoxNear(pageIndex, xNorm, yNorm)
+            if (hit != null) {
+                _wordLookup.value = null
+                _readerState.update {
+                    it.copy(
+                        selectedWordBox = hit,
+                        selectedWordPageIndex = pageIndex,
+                        showWordActionMenu = true
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun findWordBoxNear(pageIndex: Int, xNorm: Float, yNorm: Float): WordBoundingBox? {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return null
+        val targetBmp = rs.pageBitmaps[pageIndex] ?: rs.currentPageBitmap ?: return null
+        val cacheKey = docId to pageIndex
+        var boxes = wordBoxCache[cacheKey].orEmpty()
+        if (boxes.isEmpty()) {
+            boxes = PdfCoreEngine.detectWordBoundingBoxes(targetBmp)
+            wordBoxCache[cacheKey] = boxes
+            _readerState.update { it.copy(pageWordBoxes = boxes) }
+        }
+        val padX = 0.018f
+        val padY = 0.016f
+        val exactHit = boxes.firstOrNull { b ->
+            xNorm in (b.leftNorm - padX)..(b.rightNorm + padX) &&
+                yNorm in (b.topNorm - padY)..(b.bottomNorm + padY)
+        }
+        return exactHit ?: boxes.minByOrNull { b ->
+            val cx = (b.leftNorm + b.rightNorm) / 2f
+            val cy = (b.topNorm + b.bottomNorm) / 2f
+            val dx = (xNorm - cx) * 0.7f
+            val dy = (yNorm - cy) * 1.4f
+            dx * dx + dy * dy
+        }?.takeIf { b ->
+            val cx = (b.leftNorm + b.rightNorm) / 2f
+            val cy = (b.topNorm + b.bottomNorm) / 2f
+            kotlin.math.abs(xNorm - cx) <= 0.09f && kotlin.math.abs(yNorm - cy) <= 0.038f
+        }
+    }
+
+    fun dismissWordActionMenu() {
+        _readerState.update {
+            it.copy(
+                showWordActionMenu = false,
+                selectedWordBox = null,
+                selectedWordPageIndex = null
+            )
+        }
+    }
+
+    fun defineSelectedWord() {
+        val box = _readerState.value.selectedWordBox ?: return
+        _readerState.update { it.copy(showWordActionMenu = false) }
+        lookupTappedWord(box.word)
     }
 
     // --- One-Click Whole-View PDF Translation ---
@@ -977,7 +1008,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isWholeViewTranslated = false,
                     isTranslatingWholeView = false,
-                    isTranslatingAllPages = false,
                     translationProgressLabel = ""
                 )
             }
@@ -1000,7 +1030,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     wholeViewTranslationLanguage = targetLang,
                     translatedPages = existingTextMap,
                     translatedOverlayBlocks = existingOverlayMap,
-                    isTranslatingAllPages = false,
                     translationProgressLabel = ""
                 )
             }
@@ -1043,44 +1072,25 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIndex, targetWidthPx = 1040)
                 } else null
 
-            val firebaseReady = isFirebaseInitialized(appContext)
-
             // For PDFs: preserve exact original PDF formatting by translating line-level blocks
             // and drawing opaque paper-matched translated overlays directly on top of each line!
             if (doc.format == DocFormat.PDF.name && pageBmp != null) {
                 val detectedBlocks = PdfCoreEngine.detectTextLineBlocks(pageBmp)
                 if (detectedBlocks.isNotEmpty()) {
                     val blockPairs = detectedBlocks.map { it.id to it.originalText }
-                    var translationMap = if (firebaseReady) {
-                        try {
-                            aiService.translatePageBlocks(
-                                blocks = blockPairs,
-                                targetLanguageName = targetLang.displayName
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Cloud block translation unavailable, switching to ML Kit on-device translator", e)
-                            emptyMap()
-                        }
-                    } else {
-                        emptyMap()
+                    _readerState.update {
+                        it.copy(
+                            isTranslatingWholeView = true,
+                            translationProgressLabel = "Translating page ${pageIndex + 1} to ${targetLang.displayName}…"
+                        )
                     }
-                    if (translationMap.isEmpty()) {
-                        _readerState.update {
-                            it.copy(
-                                isTranslatingWholeView = true,
-                                translationProgressLabel = "On-device ${targetLang.displayName} translation (page ${pageIndex + 1})…"
-                            )
-                        }
-                        translationMap = try {
-                            OnDeviceTranslator.translateBlocks(blockPairs, targetLang)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "On-device block translation failed", e)
-                            emptyMap()
-                        }
+                    val translationMap = try {
+                        OnDeviceTranslator.translateBlocks(blockPairs, targetLang)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "On-device block translation failed", e)
+                        emptyMap()
                     }
                     // Only accept & cache block overlay if we actually translated lines (never cache untranslated text!)
                     val translatedCount = detectedBlocks.count { block ->
@@ -1101,8 +1111,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                                 rs.copy(
                                     pageBitmaps = rs.pageBitmaps + (pageIndex to pageBmp),
                                     translatedOverlayBlocks = rs.translatedOverlayBlocks + (pageIndex to overlaid),
-                                    isTranslatingWholeView = othersPending || rs.isTranslatingAllPages,
-                                    translationProgressLabel = if (othersPending || rs.isTranslatingAllPages) rs.translationProgressLabel else ""
+                                    isTranslatingWholeView = othersPending,
+                                    translationProgressLabel = if (othersPending) rs.translationProgressLabel else ""
                                 )
                             }
                         }
@@ -1120,32 +1130,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val translated = if (firebaseReady) {
-                try {
-                    aiService.translatePdfPageStream(
-                        pageText = pageText,
-                        targetLanguageName = targetLang.displayName,
-                        pageBitmap = pageBmp
-                    ) { partial ->
-                        if (_readerState.value.activeDocId == doc.id && _readerState.value.isWholeViewTranslated) {
-                            _readerState.update { rs ->
-                                rs.copy(translatedPages = rs.translatedPages + (pageIndex to partial))
-                            }
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (pageText.isNotBlank()) {
-                        Log.w(TAG, "Cloud page translation unavailable, falling back to ML Kit on-device translator", e)
-                        OnDeviceTranslator.translateText(pageText, targetLang)
-                    } else {
-                        throw e
-                    }
-                }
-            } else {
-                OnDeviceTranslator.translateText(pageText, targetLang)
-            }
+            val translated = OnDeviceTranslator.translateText(pageText, targetLang)
 
             if (translated.isNotBlank()) {
                 val bucket = docTranslationCache.getOrPut(doc.id to targetLang.code) { mutableMapOf() }
@@ -1173,8 +1158,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                             rs.copy(
                                 translatedPages = rs.translatedPages + (pageIndex to translated),
                                 translatedOverlayBlocks = rs.translatedOverlayBlocks + (pageIndex to fullOverlay),
-                                isTranslatingWholeView = othersPending || rs.isTranslatingAllPages,
-                                translationProgressLabel = if (othersPending || rs.isTranslatingAllPages) rs.translationProgressLabel else ""
+                                isTranslatingWholeView = othersPending,
+                                translationProgressLabel = if (othersPending) rs.translationProgressLabel else ""
                             )
                         }
                     }
@@ -1185,8 +1170,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     _readerState.update { rs ->
                         rs.copy(
                             translatedPages = rs.translatedPages + (pageIndex to translated),
-                            isTranslatingWholeView = othersPending || rs.isTranslatingAllPages,
-                            translationProgressLabel = if (othersPending || rs.isTranslatingAllPages) rs.translationProgressLabel else ""
+                            isTranslatingWholeView = othersPending,
+                            translationProgressLabel = if (othersPending) rs.translationProgressLabel else ""
                         )
                     }
                 }
@@ -1199,48 +1184,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             Log.e(TAG, "Whole-view PDF translation failed", e)
             _readerState.update { it.copy(isTranslatingWholeView = false, translationProgressLabel = "") }
             emitMessage("Translation failed: ${e.localizedMessage ?: "Please try again."}")
-        }
-    }
-
-    fun translateAllPagesInWholeView() {
-        wholeViewTranslationJob?.cancel()
-        wholeViewTranslationJob = viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            val targetLang = _readerState.value.wholeViewTranslationLanguage ?: settings.value.language
-            val total = doc.pageCount.coerceAtLeast(1)
-            _readerState.update {
-                it.copy(
-                    isWholeViewTranslated = true,
-                    wholeViewTranslationLanguage = targetLang,
-                    isTranslatingAllPages = true
-                )
-            }
-            try {
-                for (p in 0 until total) {
-                    if (!_readerState.value.isWholeViewTranslated || _readerState.value.activeDocId != docId) break
-                    val alreadyDone = if (doc.format == DocFormat.PDF.name) {
-                        docOverlayTranslationCache[docId to targetLang.code]?.containsKey(p) == true
-                    } else {
-                        !docTranslationCache[docId to targetLang.code]?.get(p).isNullOrBlank()
-                    }
-                    if (!alreadyDone) {
-                        _readerState.update {
-                            it.copy(translationProgressLabel = "Translating page ${p + 1} of $total to ${targetLang.displayName}…")
-                        }
-                        translateSinglePageInWholeView(doc, p, targetLang)
-                    }
-                }
-                emitMessage("Translated all $total page(s) to ${targetLang.displayName}!")
-            } finally {
-                _readerState.update {
-                    it.copy(
-                        isTranslatingAllPages = false,
-                        isTranslatingWholeView = false,
-                        translationProgressLabel = ""
-                    )
-                }
-            }
         }
     }
 
@@ -1317,7 +1260,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 activeTool = defaultTool,
                 activeColorArgb = defaultColor,
                 selectedWordBox = null,
-                selectedWordPageIndex = null
+                selectedWordPageIndex = null,
+                showWordActionMenu = false
             )
         }
         if (section != ReaderToolSection.NONE) {
@@ -1797,37 +1741,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         _readerState.update { it.copy(snapToShapeEnabled = !it.snapToShapeEnabled) }
     }
 
-    fun runOcrOnCurrentPage() {
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val bmp = _readerState.value.currentPageBitmap
-            if (bmp == null) {
-                emitMessage("No scanned page image loaded for OCR.")
-                return@launch
-            }
-            _readerState.update { it.copy(isOcrRunning = true) }
-            try {
-                val doc = repository.getDocumentById(docId) ?: return@launch
-                val text = PdfCoreEngine.runOnDeviceOcr(bmp)
-                if (text.isBlank()) {
-                    emitMessage("On-device OCR found no selectable text on this page.")
-                } else {
-                    val pageHeader = "--- Page ${doc.currentPage + 1} ---\n$text"
-                    val updated = if (doc.extractedTextCache.contains("--- Page ${doc.currentPage + 1} ---")) {
-                        doc.extractedTextCache
-                    } else {
-                        (doc.extractedTextCache + "\n\n" + pageHeader).trim()
-                    }
-                    repository.updateExtractedText(docId, updated)
-                    _readerState.update { it.copy(currentPageText = text) }
-                    emitMessage("On-device OCR extracted ${text.split(Regex("\\s+")).size} words!")
-                }
-            } finally {
-                _readerState.update { it.copy(isOcrRunning = false) }
-            }
-        }
-    }
-
     // --- Annotations & Bookmarks ---
 
     fun addAnnotation(
@@ -2023,7 +1936,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val detectedLabel = recognized?.rawPdfFontName.orEmpty()
             val styleMeta = PdfTextStyleMeta(
                 fontFamily = matchedFontId,
-                fontSizeSp = sampled?.estimatedFontSizeSp ?: 12f,
+                fontSizeSp = if (targetType == AnnotationType.FORM_FIELD) {
+                    (8.5f + _readerState.value.activeStrokeWidth * 1.15f).coerceIn(10f, 22f)
+                } else {
+                    sampled?.estimatedFontSizeSp ?: 12f
+                },
                 isBold = recognized?.isBold ?: false,
                 isItalic = recognized?.isItalic ?: false,
                 coverBackground = isEdit && (sampled?.matchedExistingLine == true),
@@ -2034,10 +1951,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val y = if (isEdit && sampled != null) sampled.yNorm else (yNorm - 0.014f).coerceIn(0.02f, 0.93f)
             val w = if (isEdit && sampled != null) sampled.widthNorm.coerceIn(0.16f, 0.94f) else 0.44f
             val h = if (isEdit && sampled != null) sampled.heightNorm.coerceIn(0.024f, 0.16f) else 0.038f
-            val inkColor = if (sampled != null) {
-                sampled.inkColorArgb.toLong() or 0xFF000000L
-            } else {
-                0xFF18181BL
+            val inkColor = when {
+                targetType == AnnotationType.FORM_FIELD ->
+                    (_readerState.value.activeColorArgb or 0xFF000000L)
+                sampled != null ->
+                    sampled.inkColorArgb.toLong() or 0xFF000000L
+                else -> 0xFF18181BL
             }
 
             val newId = repository.insertAnnotation(
@@ -2366,7 +2285,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 englishMeaning = offline.englishMeaning,
                 translatedMeaning = translated,
                 isSavedInVocabulary = alreadyExists || autoAdd,
-                isAiEnriching = false
+                isLoading = false
             )
             if (autoAdd) {
                 viewModelScope.launch {
@@ -2400,7 +2319,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             englishMeaning = "Looking up online…",
             translatedMeaning = "…",
             isSavedInVocabulary = alreadyExists,
-            isAiEnriching = true
+            isLoading = true
         )
         viewModelScope.launch {
             val contextSnippet = _readerState.value.currentPageText.take(350)
@@ -2424,7 +2343,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     if (inserted) WordOfTheDayWidgetReceiver.triggerUpdate(appContext)
                     saved = true
                 }
-                _wordLookup.value = resolved.copy(isSavedInVocabulary = saved, isAiEnriching = false)
+                _wordLookup.value = resolved.copy(isSavedInVocabulary = saved, isLoading = false)
             } else {
                 _wordLookup.value = WordLookupState(
                     word = displayWord,
@@ -2432,7 +2351,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     englishMeaning = "Connect to the internet and tap again to look up.",
                     translatedMeaning = "—",
                     isSavedInVocabulary = alreadyExists,
-                    isAiEnriching = false
+                    isLoading = false
                 )
             }
         }
@@ -2440,7 +2359,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun resolveWordMeaningOnline(
         cleanedWord: String,
-        contextSnippet: String,
+        @Suppress("UNUSED_PARAMETER") contextSnippet: String,
         lang: SupportedLanguage
     ): WordLookupState? {
         val displayWord = cleanedWord.replaceFirstChar { it.uppercase() }
@@ -2453,41 +2372,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
 
-        val hasGoodEnglish = !internetRes?.englishMeaning.isNullOrBlank()
-        val hasGoodTranslation = !internetRes?.translatedMeaning.isNullOrBlank() &&
-            !internetRes!!.translatedMeaning.equals(cleanedWord, ignoreCase = true)
-
-        if (hasGoodEnglish && (lang == SupportedLanguage.ENGLISH || hasGoodTranslation)) {
-            return WordLookupState(
-                word = internetRes!!.word,
-                partOfSpeech = internetRes.partOfSpeech,
-                englishMeaning = internetRes.englishMeaning,
-                translatedMeaning = internetRes.translatedMeaning,
-                exampleSentence = internetRes.exampleSentence
-            )
-        }
-
-        // 2. Enrich or complete with Gemini AI online dictionary (when Firebase is configured)
-        val aiRes = if (isFirebaseInitialized(appContext)) {
-            try {
-                aiService.lookupWordOnline(cleanedWord, contextSnippet, lang.displayName)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Gemini online dictionary lookup failed for '$cleanedWord'", e)
-                null
-            }
-        } else null
-
-        val finalEnglish = internetRes?.englishMeaning?.takeIf { it.isNotBlank() }
-            ?: aiRes?.englishMeaning?.takeIf { it.isNotBlank() && !it.contains("not found", ignoreCase = true) }
-            ?: ""
+        val finalEnglish = internetRes?.englishMeaning?.takeIf { it.isNotBlank() } ?: ""
         var finalTranslated = internetRes?.translatedMeaning?.takeIf {
-            it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
-        } ?: aiRes?.translatedMeaning?.takeIf {
             it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
         } ?: ""
 
+        // 2. Fallback to Google ML Kit on-device translator for target language meaning
         if (finalTranslated.isBlank() && lang != SupportedLanguage.ENGLISH) {
             finalTranslated = try {
                 OnDeviceTranslator.translateText(cleanedWord, lang)
@@ -2502,17 +2392,14 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             return null
         }
 
-        val pos = internetRes?.partOfSpeech?.takeIf { it.isNotBlank() && it != "Word" }
-            ?: aiRes?.partOfSpeech?.takeIf { it.isNotBlank() }
-            ?: "Word"
+        val pos = internetRes?.partOfSpeech?.takeIf { it.isNotBlank() } ?: "Word"
 
         return WordLookupState(
-            word = aiRes?.word?.takeIf { it.isNotBlank() } ?: internetRes?.word ?: displayWord,
+            word = internetRes?.word ?: displayWord,
             partOfSpeech = pos,
             englishMeaning = finalEnglish.ifBlank { finalTranslated },
             translatedMeaning = finalTranslated.ifBlank { finalEnglish },
-            exampleSentence = internetRes?.exampleSentence?.ifBlank { aiRes?.exampleSentence.orEmpty() }
-                ?: aiRes?.exampleSentence.orEmpty()
+            exampleSentence = internetRes?.exampleSentence.orEmpty()
         )
     }
 
@@ -2528,13 +2415,13 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             englishMeaning = "Looking up online…",
             translatedMeaning = "…",
             isSavedInVocabulary = alreadyExists,
-            isAiEnriching = true
+            isLoading = true
         )
         viewModelScope.launch {
             val resolved = resolveWordMeaningOnline(cleaned, "", lang)
             if (resolved != null) {
                 val exists = allVocabWords.value.any { it.normalizedWord.equals(resolved.word, ignoreCase = true) }
-                _vocabOnlineLookup.value = resolved.copy(isSavedInVocabulary = exists, isAiEnriching = false)
+                _vocabOnlineLookup.value = resolved.copy(isSavedInVocabulary = exists, isLoading = false)
             } else {
                 _vocabOnlineLookup.value = WordLookupState(
                     word = displayWord,
@@ -2542,7 +2429,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     englishMeaning = "Could not find online meaning. Check internet connection.",
                     translatedMeaning = "—",
                     isSavedInVocabulary = alreadyExists,
-                    isAiEnriching = false
+                    isLoading = false
                 )
             }
         }
@@ -2603,7 +2490,13 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissWordLookup() {
         _wordLookup.value = null
-        _readerState.update { it.copy(selectedWordBox = null, selectedWordPageIndex = null) }
+        _readerState.update {
+            it.copy(
+                selectedWordBox = null,
+                selectedWordPageIndex = null,
+                showWordActionMenu = false
+            )
+        }
     }
 
     fun saveWordToVault(
@@ -2672,131 +2565,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Firebase AI Logic Features ---
-
-    fun sendAiChatQuestion(question: String) {
-        val trimmed = question.trim()
-        if (trimmed.isEmpty()) return
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            repository.addChatMessage(docId, "user", trimmed)
-            _aiPanelState.value = AiPanelState.Loading
-            try {
-                val contextText = doc.extractedTextCache.ifBlank { _readerState.value.currentPageText }
-                val historyPairs = activeChatMessages.value.map { it.role to it.content }
-                val reply = aiService.chatWithDocumentStream(
-                    documentTitle = doc.title,
-                    documentContext = contextText,
-                    historyPairs = historyPairs,
-                    userQuestion = trimmed,
-                    pageBitmap = _readerState.value.currentPageBitmap
-                ) { partial ->
-                    _aiPanelState.value = AiPanelState.Streaming("AI Answer", partial)
-                }
-                if (reply.isNotBlank()) {
-                    repository.addChatMessage(docId, "model", reply)
-                    _aiPanelState.value = AiPanelState.Idle
-                } else {
-                    _aiPanelState.value = AiPanelState.Error("Gemini returned an empty response.")
-                }
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI chat timed out", e)
-                _aiPanelState.value = AiPanelState.Error("AI request timed out. Please try again.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "AI chat failed", e)
-                val friendly = if (!isFirebaseInitialized(appContext) || e.message?.contains("FirebaseApp", ignoreCase = true) == true) {
-                    "Firebase config (google-services.json) is missing in this APK build. Add GOOGLE_SERVICES_JSON in GitHub Secrets and rebuild to enable AI Chat."
-                } else {
-                    e.localizedMessage ?: "AI chat failed."
-                }
-                _aiPanelState.value = AiPanelState.Error(friendly)
-            }
-        }
-    }
-
-    fun runAiSummary() {
-        runSingleAiTool("AI Document Summary") { doc, text ->
-            aiService.summarizeDocumentStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("AI Document Summary", partial)
-            }
-        }
-    }
-
-    fun runAiSimplify() {
-        runSingleAiTool("Plain-Language Explanation") { _, text ->
-            aiService.simplifyPlainLanguageStream(text) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("Plain-Language Explanation", partial)
-            }
-        }
-    }
-
-    fun runAiTranslate() {
-        val lang = settings.value.language
-        runSingleAiTool("Translation (${lang.displayName})") { _, text ->
-            if (isFirebaseInitialized(appContext)) {
-                try {
-                    aiService.translatePassageStream(text, lang.displayName) { partial ->
-                        _aiPanelState.value = AiPanelState.Streaming("Translation (${lang.displayName})", partial)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Cloud passage translation unavailable, falling back to ML Kit on-device translator", e)
-                    OnDeviceTranslator.translateText(text, lang)
-                }
-            } else {
-                OnDeviceTranslator.translateText(text, lang)
-            }
-        }
-    }
-
-    fun runAiStudyGuide() {
-        runSingleAiTool("AI Study Guide") { doc, text ->
-            aiService.generateStudyGuideStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("AI Study Guide", partial)
-            }
-        }
-    }
-
-    fun runAiMindMap() {
-        runSingleAiTool("AI Mind Map") { doc, text ->
-            aiService.generateMindMapStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("AI Mind Map", partial)
-            }
-        }
-    }
-
-    fun runAiQuiz() {
-        runSingleAiTool("AI Practice Quiz") { doc, text ->
-            aiService.generateQuizStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("AI Practice Quiz", partial)
-            }
-        }
-    }
-
-    fun runAiPodcast() {
-        runSingleAiTool("AI Audio Podcast Recap") { doc, text ->
-            val script = aiService.generatePodcastScriptStream(doc.title, text, _readerState.value.currentPageBitmap) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("AI Audio Podcast Recap", partial)
-            }
-            if (script.isNotBlank()) {
-                audiobookController.startDocumentReading(
-                    title = "${doc.title} — Podcast",
-                    rawText = script,
-                    smartClean = true,
-                    rate = settings.value.ttsSpeed
-                ) {
-                    audiobookController.stop()
-                }
-            }
-            script
-        }
-    }
-
-    fun ensureActiveDocumentForAi(): Boolean {
+    fun ensureActiveDocumentSelected(): Boolean {
         if (_readerState.value.activeDocId != null) return true
         val firstDoc = allDocuments.value.firstOrNull { !it.isPasswordLocked } ?: return false
         _activeDocIdFlow.value = firstDoc.id
@@ -2805,79 +2574,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             rs.copy(openTabIds = tabs, activeDocId = firstDoc.id)
         }
         return true
-    }
-
-    fun runAiExtractKeyWords() {
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            val text = _readerState.value.currentPageText.ifBlank { doc.extractedTextCache }
-            val pageBmp = _readerState.value.currentPageBitmap
-            if (text.isBlank() && pageBmp == null) {
-                _aiPanelState.value = AiPanelState.Error("Open a PDF page to extract key vocabulary.")
-                return@launch
-            }
-            _aiPanelState.value = AiPanelState.Loading
-            try {
-                val lang = settings.value.language
-                val words = aiService.extractKeyWords(text, lang.displayName, pageBmp)
-                if (words.isEmpty()) {
-                    _aiPanelState.value = AiPanelState.Error("No key vocabulary extracted.")
-                } else {
-                    _aiPanelState.value = AiPanelState.Keywords(words)
-                }
-            } catch (e: TimeoutCancellationException) {
-                _aiPanelState.value = AiPanelState.Error("Keyword extraction timed out. Please retry.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Keyword extraction failed", e)
-                _aiPanelState.value = AiPanelState.Error(e.localizedMessage ?: "Keyword extraction failed.")
-            }
-        }
-    }
-
-    private fun runSingleAiTool(
-        title: String,
-        action: suspend (DocumentEntity, String) -> String
-    ) {
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            val text = _readerState.value.currentPageText.ifBlank { doc.extractedTextCache }
-            _aiPanelState.value = AiPanelState.Loading
-            try {
-                val full = action(doc, text)
-                if (full.isNotBlank()) {
-                    _aiPanelState.value = AiPanelState.Success(title, full)
-                } else {
-                    _aiPanelState.value = AiPanelState.Error("Model returned an empty response.")
-                }
-            } catch (e: TimeoutCancellationException) {
-                _aiPanelState.value = AiPanelState.Error("Generation timed out. Please try again.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "$title failed", e)
-                val friendly = if (!isFirebaseInitialized(appContext) || e.message?.contains("FirebaseApp", ignoreCase = true) == true) {
-                    "Firebase config (google-services.json) is missing in this APK build. Add GOOGLE_SERVICES_JSON in GitHub Secrets and rebuild to enable $title."
-                } else {
-                    e.localizedMessage ?: "$title failed."
-                }
-                _aiPanelState.value = AiPanelState.Error(friendly)
-            }
-        }
-    }
-
-    fun clearAiPanelState() {
-        _aiPanelState.value = AiPanelState.Idle
-    }
-
-    fun clearChatHistory() {
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            repository.clearChat(docId)
-        }
     }
 
     // --- Audiobook & TTS ---
@@ -2890,32 +2586,25 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val isPdf = doc.format == DocFormat.PDF.name
             val pdfFile = if (isPdf) PdfCoreEngine.getCleanSourcePdfFile(appContext, doc) else null
 
-            // Render on-demand for image/scanned PDFs so Auto-OCR works even before the bitmap finishes caching
             var bmp = _readerState.value.pageBitmaps[pageIdx] ?: _readerState.value.currentPageBitmap
             if (bmp == null && pdfFile != null) {
                 bmp = PdfCoreEngine.renderPdfPage(pdfFile, pageIdx, targetWidthPx = 1120)
             }
 
             var lineBlocks = if (bmp != null) {
-                _readerState.update { it.copy(isOcrRunning = true) }
-                try {
-                    var detected = PdfCoreEngine.detectTextLineBlocks(bmp)
-                    if (detected.isEmpty() && pdfFile != null) {
-                        // Auto-retry OCR with contrast boost for faint or scanned image PDFs
-                        val boosted = PdfCoreEngine.renderPdfPage(
-                            file = pdfFile,
-                            pageIndex = pageIdx,
-                            targetWidthPx = 1280,
-                            contrastBooster = true
-                        )
-                        if (boosted != null) {
-                            detected = PdfCoreEngine.detectTextLineBlocks(boosted)
-                        }
+                var detected = PdfCoreEngine.detectTextLineBlocks(bmp)
+                if (detected.isEmpty() && pdfFile != null) {
+                    val boosted = PdfCoreEngine.renderPdfPage(
+                        file = pdfFile,
+                        pageIndex = pageIdx,
+                        targetWidthPx = 1280,
+                        contrastBooster = true
+                    )
+                    if (boosted != null) {
+                        detected = PdfCoreEngine.detectTextLineBlocks(boosted)
                     }
-                    detected
-                } finally {
-                    _readerState.update { it.copy(isOcrRunning = false) }
                 }
+                detected
             } else emptyList()
 
             val ocrText = if (lineBlocks.isNotEmpty()) {
@@ -2965,6 +2654,169 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * Starts Read Aloud directly from the selected/tapped word on the PDF page
+     * (continuing smoothly through the rest of that page and subsequent pages).
+     */
+    fun startAudiobookFromSelectedWord(
+        explicitPageIndex: Int? = null,
+        explicitWordBox: WordBoundingBox? = null,
+        fallbackWord: String? = null
+    ) {
+        val rs = _readerState.value
+        val wordBox = explicitWordBox ?: rs.selectedWordBox
+        val targetPage = explicitPageIndex ?: rs.selectedWordPageIndex
+        val wordQuery = (wordBox?.word ?: fallbackWord ?: _wordLookup.value?.word).orEmpty().trim()
+
+        _wordLookup.value = null
+        _readerState.update {
+            it.copy(
+                showWordActionMenu = false,
+                selectedWordBox = null,
+                selectedWordPageIndex = null
+            )
+        }
+
+        viewModelScope.launch {
+            val docId = _readerState.value.activeDocId ?: return@launch
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            val pageIdx = (targetPage ?: doc.currentPage).coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+            val isPdf = doc.format == DocFormat.PDF.name
+            val pdfFile = if (isPdf) PdfCoreEngine.getCleanSourcePdfFile(appContext, doc) else null
+
+            var bmp = _readerState.value.pageBitmaps[pageIdx] ?: _readerState.value.currentPageBitmap
+            if (bmp == null && pdfFile != null) {
+                bmp = PdfCoreEngine.renderPdfPage(pdfFile, pageIdx, targetWidthPx = 1120)
+            }
+
+            val lineBlocks = if (bmp != null) {
+                var detected = PdfCoreEngine.detectTextLineBlocks(bmp)
+                if (detected.isEmpty() && pdfFile != null) {
+                    val boosted = PdfCoreEngine.renderPdfPage(
+                        file = pdfFile,
+                        pageIndex = pageIdx,
+                        targetWidthPx = 1280,
+                        contrastBooster = true
+                    )
+                    if (boosted != null) {
+                        detected = PdfCoreEngine.detectTextLineBlocks(boosted)
+                    }
+                }
+                detected
+            } else emptyList()
+
+            val remainingBlocks: List<TranslatedTextBlock>
+            val remainingText: String
+
+            if (lineBlocks.isNotEmpty() && wordBox != null) {
+                val wordCenterY = (wordBox.topNorm + wordBox.bottomNorm) / 2f
+                val wordCenterX = (wordBox.leftNorm + wordBox.rightNorm) / 2f
+                val anchorIdx = lineBlocks.indices.minByOrNull { idx ->
+                    val b = lineBlocks[idx]
+                    val lineCy = (b.topNorm + b.bottomNorm) / 2f
+                    val dy = kotlin.math.abs(lineCy - wordCenterY)
+                    val xPenalty = when {
+                        wordCenterX < b.leftNorm -> (b.leftNorm - wordCenterX) * 0.45f
+                        wordCenterX > b.rightNorm -> (wordCenterX - b.rightNorm) * 0.45f
+                        else -> 0f
+                    }
+                    dy * 2.5f + xPenalty
+                } ?: 0
+
+                val anchorLine = lineBlocks[anchorIdx]
+                val slicedFirstLine = sliceLineStartingFromWord(anchorLine, wordBox)
+                remainingBlocks = lineBlocks.drop(anchorIdx)
+                remainingText = buildString {
+                    append(slicedFirstLine)
+                    for (i in (anchorIdx + 1) until lineBlocks.size) {
+                        append('\n')
+                        append(lineBlocks[i].originalText)
+                    }
+                }.trim()
+            } else {
+                val fullText = if (lineBlocks.isNotEmpty()) {
+                    lineBlocks.joinToString("\n") { it.originalText }
+                } else {
+                    extractTextForSpecificPage(doc.extractedTextCache, pageIdx).ifBlank { _readerState.value.currentPageText }
+                }
+                remainingBlocks = lineBlocks
+                remainingText = if (wordQuery.isNotBlank() && fullText.isNotBlank()) {
+                    val idx = findWordStartIndex(fullText, wordQuery)
+                    if (idx >= 0) fullText.substring(idx).trim() else fullText
+                } else {
+                    fullText
+                }
+            }
+
+            if (remainingText.isBlank()) {
+                emitMessage("No readable text detected on page ${pageIdx + 1}.")
+                return@launch
+            }
+
+            val s = settings.value
+            audiobookController.startDocumentReading(
+                title = "${doc.title} • p.${pageIdx + 1}",
+                rawText = remainingText,
+                smartClean = s.smartAudioTextCleaning,
+                rate = s.ttsSpeed,
+                docId = docId,
+                pageIndex = pageIdx,
+                pageLineBlocks = remainingBlocks
+            ) {
+                if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
+                    goToPage(pageIdx + 1)
+                    viewModelScope.launch {
+                        kotlinx.coroutines.delay(550L)
+                        startAudiobookForActivePage()
+                    }
+                } else {
+                    audiobookController.stop()
+                }
+            }
+        }
+    }
+
+    private fun sliceLineStartingFromWord(
+        line: TranslatedTextBlock,
+        wordBox: WordBoundingBox
+    ): String {
+        val text = line.originalText
+        val target = wordBox.word.trim()
+        if (text.isBlank() || target.isBlank()) return text
+
+        val lineWidth = (line.rightNorm - line.leftNorm).coerceAtLeast(0.01f)
+        val expectedFrac = ((wordBox.leftNorm - line.leftNorm) / lineWidth).coerceIn(0f, 1f)
+
+        val candidates = mutableListOf<Int>()
+        val cleanTarget = target.trim { !it.isLetterOrDigit() }
+        val pattern = Regex("(?i)\\b${Regex.escape(cleanTarget.ifBlank { target })}\\b")
+        pattern.findAll(text).forEach { m -> candidates.add(m.range.first) }
+
+        if (candidates.isEmpty()) {
+            var searchFrom = 0
+            while (searchFrom < text.length) {
+                val found = text.indexOf(target, startIndex = searchFrom, ignoreCase = true)
+                if (found < 0) break
+                candidates.add(found)
+                searchFrom = found + target.length.coerceAtLeast(1)
+            }
+        }
+        if (candidates.isEmpty()) return text
+
+        val bestStart = candidates.minByOrNull { pos ->
+            val posFrac = pos.toFloat() / text.length.coerceAtLeast(1).toFloat()
+            kotlin.math.abs(posFrac - expectedFrac)
+        } ?: candidates.first()
+
+        return text.substring(bestStart).trim()
+    }
+
+    private fun findWordStartIndex(text: String, word: String): Int {
+        val clean = word.trim { !it.isLetterOrDigit() }.ifBlank { word.trim() }
+        val m = Regex("(?i)\\b${Regex.escape(clean)}\\b").find(text)
+        return m?.range?.first ?: text.indexOf(clean, ignoreCase = true)
     }
 
     fun startVoiceVocabRevision() {
@@ -3114,17 +2966,89 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         _selectedFolder.value = folderName
     }
 
-    // --- Google Drive Login, Direct Folder Browsing & Sync Google Folder ---
+    // --- Unlimited Multiple Google Accounts, Drive Browsing & Folder Sync ---
 
-    fun onDriveAccessTokenAcquired(accessToken: String, silent: Boolean = false) {
+    private val driveTokensByEmail = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun onDriveAccessTokenAcquired(
+        accessToken: String,
+        accountEmail: String = "",
+        displayName: String = "",
+        photoUrl: String = "",
+        silent: Boolean = false
+    ) {
+        val prevEmail = _driveState.value.activeAccountEmail
+        val normalizedEmail = accountEmail.trim()
+        val isSwitchingAccount = normalizedEmail.isNotBlank() &&
+            !prevEmail.equals(normalizedEmail, ignoreCase = true)
+
+        if (isSwitchingAccount) {
+            GoogleDriveEngine.clearAccountCaches()
+        }
+
         driveAccessToken = accessToken
+        if (normalizedEmail.isNotBlank()) {
+            driveTokensByEmail[normalizedEmail.lowercase()] = accessToken
+            viewModelScope.launch {
+                settingsRepo.upsertLinkedGoogleAccount(
+                    com.example.data.LinkedGoogleAccount(
+                        email = normalizedEmail,
+                        displayName = displayName.trim(),
+                        photoUrl = photoUrl.trim()
+                    ),
+                    makeActive = true
+                )
+            }
+        }
+
+        val knownAccount = settings.value.linkedGoogleAccounts.firstOrNull {
+            it.email.equals(normalizedEmail, ignoreCase = true)
+        }
+        val resolvedName = displayName.trim().ifBlank { knownAccount?.displayName.orEmpty() }
+
         _driveState.update {
             it.copy(
                 isConnected = true,
+                activeAccountEmail = normalizedEmail.ifBlank { it.activeAccountEmail },
+                activeAccountName = resolvedName.ifBlank {
+                    if (isSwitchingAccount) "" else it.activeAccountName
+                },
                 errorMessage = null,
-                breadcrumbs = if (silent && it.breadcrumbs.isNotEmpty()) it.breadcrumbs else listOf(DriveBreadcrumb("root", "My Drive"))
+                breadcrumbs = if (silent && !isSwitchingAccount && it.breadcrumbs.isNotEmpty()) {
+                    it.breadcrumbs
+                } else {
+                    listOf(DriveBreadcrumb("root", "My Drive"))
+                }
             )
         }
+
+        // Fetch real Google account email, display name, and avatar from Drive About API
+        if (normalizedEmail.isBlank() || resolvedName.isBlank()) {
+            viewModelScope.launch {
+                GoogleDriveEngine.fetchAccountProfile(accessToken).onSuccess { profile ->
+                    driveTokensByEmail[profile.email.lowercase()] = accessToken
+                    settingsRepo.upsertLinkedGoogleAccount(
+                        com.example.data.LinkedGoogleAccount(
+                            email = profile.email,
+                            displayName = profile.displayName,
+                            photoUrl = profile.photoUrl
+                        ),
+                        makeActive = true
+                    )
+                    _driveState.update { cur ->
+                        cur.copy(
+                            activeAccountEmail = profile.email,
+                            activeAccountName = profile.displayName
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!silent && normalizedEmail.isNotBlank()) {
+            emitMessage("Signed in as ${resolvedName.ifBlank { normalizedEmail }}")
+        }
+
         // Flush any fast live sidecar strokes queued while offline/unauthenticated
         if (pendingFastSyncDocIds.isNotEmpty()) {
             val fastQueued = pendingFastSyncDocIds.toList()
@@ -3160,8 +3084,50 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         if (pendingSync != null) {
             pendingDriveSyncTarget = null
             syncGoogleDriveFolder(pendingSync.first, pendingSync.second)
-        } else if (!silent || _driveState.value.items.isEmpty()) {
+        } else if (!silent || isSwitchingAccount || _driveState.value.items.isEmpty()) {
             loadDriveFolderInternal(_driveState.value.breadcrumbs.lastOrNull()?.id ?: "root")
+        }
+    }
+
+    fun trySwitchToCachedGoogleAccount(email: String): Boolean {
+        val clean = email.trim()
+        if (clean.isBlank()) return false
+        val cached = driveTokensByEmail[clean.lowercase()] ?: return false
+        val meta = settings.value.linkedGoogleAccounts.firstOrNull {
+            it.email.equals(clean, ignoreCase = true)
+        }
+        onDriveAccessTokenAcquired(
+            accessToken = cached,
+            accountEmail = clean,
+            displayName = meta?.displayName.orEmpty(),
+            photoUrl = meta?.photoUrl.orEmpty(),
+            silent = false
+        )
+        return true
+    }
+
+    fun removeLinkedGoogleAccount(email: String, onReconnectNext: (String) -> Unit) {
+        val clean = email.trim()
+        if (clean.isBlank()) return
+        driveTokensByEmail.remove(clean.lowercase())
+        val wasActive = _driveState.value.activeAccountEmail.equals(clean, ignoreCase = true)
+        viewModelScope.launch {
+            val nextEmail = settingsRepo.removeLinkedGoogleAccount(clean)
+            if (wasActive) {
+                GoogleDriveEngine.clearAccountCaches()
+                if (nextEmail.isNotBlank()) {
+                    if (!trySwitchToCachedGoogleAccount(nextEmail)) {
+                        driveAccessToken = null
+                        _driveState.value = GoogleDriveUiState(activeAccountEmail = nextEmail)
+                        onReconnectNext(nextEmail)
+                    }
+                } else {
+                    driveAccessToken = null
+                    pendingDriveSyncTarget = null
+                    _driveState.value = GoogleDriveUiState()
+                }
+            }
+            emitMessage("Removed $clean")
         }
     }
 
@@ -3266,6 +3232,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectGoogleDrive() {
+        val activeEmail = _driveState.value.activeAccountEmail
+        if (activeEmail.isNotBlank()) {
+            driveTokensByEmail.remove(activeEmail.lowercase())
+        }
+        GoogleDriveEngine.clearAccountCaches()
         driveAccessToken = null
         pendingDriveSyncTarget = null
         _driveState.value = GoogleDriveUiState()
@@ -3487,45 +3458,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun flattenActivePdf() {
-        viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            _isToolBusy.value = true
-            try {
-                val anns = repository.getAnnotationsSnapshot(docId)
-                val flattened = PdfCoreEngine.flattenPdfWithAnnotations(appContext, doc, anns)
-                if (flattened != null) {
-                    repository.insertDocument(flattened)
-                    emitMessage("Flattened PDF saved: ${flattened.title}")
-                } else {
-                    emitMessage("Flatten requires a PDF document.")
-                }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    fun mergeDocuments(docIds: List<Long>, outputTitle: String) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val docs = docIds.mapNotNull { repository.getDocumentById(it) }.filter { it.format == DocFormat.PDF.name && !it.isPasswordLocked }
-                val merged = PdfConverterTools.mergePdfs(appContext, docs, outputTitle)
-                if (merged != null) {
-                    val id = repository.insertDocument(merged)
-                    emitMessage("Merged ${docs.size} PDFs into \"${merged.title}\"")
-                    openDocumentInReader(id)
-                } else {
-                    emitMessage("Select at least 2 unlocked PDFs to merge.")
-                }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
     fun organizeOrSplitDocument(doc: DocumentEntity, items: List<PageOrganizerItem>, outputTitle: String) {
         viewModelScope.launch {
             _isToolBusy.value = true
@@ -3538,118 +3470,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     emitMessage("Could not process pages.")
                 }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    private val _compareResult = MutableStateFlow<PdfCompareSummary?>(null)
-    val compareResult: StateFlow<PdfCompareSummary?> = _compareResult.asStateFlow()
-
-    fun clearCompareResult() {
-        _compareResult.value = null
-    }
-
-    fun applyWatermark(
-        doc: DocumentEntity,
-        text: String,
-        opacityPercent: Int,
-        rotationDegrees: Float,
-        colorArgb: Int
-    ) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val out = PdfConverterTools.applyWatermarkToPdf(
-                    context = appContext,
-                    sourceDoc = doc,
-                    watermarkText = text,
-                    opacityPercent = opacityPercent,
-                    rotationDegrees = rotationDegrees,
-                    colorArgb = colorArgb
-                )
-                if (out != null) {
-                    val id = repository.insertDocument(out)
-                    emitMessage("Watermark saved: ${out.title}")
-                    openDocumentInReader(id)
-                } else {
-                    emitMessage("Could not apply watermark.")
-                }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    fun applyHeaderFooter(
-        doc: DocumentEntity,
-        headerText: String,
-        footerText: String,
-        includePageNumbers: Boolean
-    ) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val out = PdfConverterTools.applyHeaderFooterToPdf(
-                    context = appContext,
-                    sourceDoc = doc,
-                    headerText = headerText,
-                    footerText = footerText,
-                    includePageNumbers = includePageNumbers
-                )
-                if (out != null) {
-                    val id = repository.insertDocument(out)
-                    emitMessage("Header & Footer applied: ${out.title}")
-                    openDocumentInReader(id)
-                } else {
-                    emitMessage("Could not apply header/footer.")
-                }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    fun applyBatesNumbering(
-        doc: DocumentEntity,
-        prefix: String,
-        startNumber: Int,
-        digits: Int,
-        suffix: String,
-        position: String
-    ) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val out = PdfConverterTools.applyBatesNumberingToPdf(
-                    context = appContext,
-                    sourceDoc = doc,
-                    prefix = prefix,
-                    startNumber = startNumber,
-                    digits = digits,
-                    suffix = suffix,
-                    position = position
-                )
-                if (out != null) {
-                    val id = repository.insertDocument(out)
-                    emitMessage("Bates numbering applied: ${out.title}")
-                    openDocumentInReader(id)
-                } else {
-                    emitMessage("Could not apply Bates numbering.")
-                }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    fun compareTwoDocuments(docA: DocumentEntity, docB: DocumentEntity) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val summary = PdfConverterTools.compareTwoPdfs(docA, docB)
-                _compareResult.value = summary
             } finally {
                 _isToolBusy.value = false
             }
@@ -3684,20 +3504,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     emitMessage("Created PDF from ${uris.size} image(s)")
                     openDocumentInReader(id)
                 }
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
-    fun saveScannedPerspectivePdf(bitmap: Bitmap, cornersNorm: List<Pair<Float, Float>>, enhanceContrast: Boolean, title: String) {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val doc = PdfConverterTools.warpPerspectiveAndSavePdf(appContext, bitmap, cornersNorm, enhanceContrast, title)
-                val id = repository.insertDocument(doc)
-                emitMessage("Scanned PDF saved with on-device OCR!")
-                openDocumentInReader(id)
             } finally {
                 _isToolBusy.value = false
             }
@@ -3853,29 +3659,6 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createAndShareZipBackup() {
-        viewModelScope.launch {
-            _isToolBusy.value = true
-            try {
-                val docs = repository.getAllDocumentsSnapshot()
-                val vocab = repository.getAllVocabChronological()
-                val anns = repository.getAllAnnotationsSnapshot()
-                val zip = SecurityBackupEngine.createLocalZipBackup(appContext, docs, vocab, anns)
-                SecurityBackupEngine.shareFileViaSystemSheet(
-                    appContext,
-                    zip,
-                    "application/zip",
-                    "Save Local ZIP or Upload to Google Drive"
-                )
-                emitMessage("ZIP Backup created (${zip.length() / 1024} KB)")
-            } catch (e: Exception) {
-                emitMessage("Backup failed: ${e.localizedMessage}")
-            } finally {
-                _isToolBusy.value = false
-            }
-        }
-    }
-
     fun printDocument(doc: DocumentEntity) {
         if (doc.format != DocFormat.PDF.name || doc.isPasswordLocked) {
             emitMessage("Direct print is available for unlocked PDF files.")
@@ -3943,6 +3726,23 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun setSmartClean(enabled: Boolean) = viewModelScope.launch { settingsRepo.setSmartClean(enabled) }
     fun setBiometricGlobal(enabled: Boolean) = viewModelScope.launch { settingsRepo.setBiometricGlobal(enabled) }
     fun setGridView(enabled: Boolean) = viewModelScope.launch { settingsRepo.setGridView(enabled) }
+    fun saveSignaturePreset(presetJson: String, isInitials: Boolean) = viewModelScope.launch {
+        if (isInitials) {
+            settingsRepo.setSavedInitialsJson(presetJson)
+        } else {
+            settingsRepo.setSavedSignatureJson(presetJson)
+        }
+    }
+    fun setShowTranslateButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowTranslateButton(visible) }
+    fun setShowFullScreenButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowFullScreenButton(visible) }
+    fun setShowVocabButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowVocabButton(visible) }
+    fun setShowReadAloudButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowReadAloudButton(visible) }
+    fun setShowViewSettingsButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowViewSettingsButton(visible) }
+    fun setShowSearchButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowSearchButton(visible) }
+    fun setDefaultZoom(zoom: Float) = viewModelScope.launch { settingsRepo.setDefaultZoom(zoom) }
+    fun setMaxZoom(zoom: Float) = viewModelScope.launch { settingsRepo.setMaxZoom(zoom) }
+    fun setShowZoomIndicator(show: Boolean) = viewModelScope.launch { settingsRepo.setShowZoomIndicator(show) }
+    fun setCleanFullScreenMode(enabled: Boolean) = viewModelScope.launch { settingsRepo.setCleanFullScreenMode(enabled) }
 
     override fun onCleared() {
         super.onCleared()

@@ -145,15 +145,3 @@ data class VocabWordEntity(
     val nextReviewAt: Long = System.currentTimeMillis(),
     val createdAt: Long = System.currentTimeMillis()
 )
-
-@Entity(
-    tableName = "chat_messages",
-    indices = [Index(value = ["documentId"])]
-)
-data class ChatMessageEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val documentId: Long,
-    val role: String,
-    val content: String,
-    val createdAt: Long = System.currentTimeMillis()
-)

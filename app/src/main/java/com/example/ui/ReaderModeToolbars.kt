@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -49,9 +52,11 @@ import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -86,8 +91,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.text.font.FontStyle
 import com.example.data.AnnotationEntity
+import com.example.engine.PdfCoreEngine
 import com.example.engine.PdfFontManager
+import org.json.JSONObject
 import com.example.engine.PdfTextStyleMeta
 import com.example.viewmodel.EditorToolMode
 import com.example.viewmodel.ReaderToolSection
@@ -372,28 +383,64 @@ fun DrawModeBottomBar(
 }
 
 /**
- * 3. FILL & SIGN MODE — ONLY Form Text (A), Cross (X), Check (✓), Dot (•), Box (▭), Line (—), and Signature/Initials (✒).
+ * Curated solid ink palette for Fill & Sign (Form Text, Check/Cross/Dot/Circle/Box/Line, Date, Stamp, Signatures).
+ */
+internal val FILL_SIGN_INK_COLORS: List<Pair<String, Long>> = listOf(
+    "Black" to 0xFF18181BL,
+    "Navy" to 0xFF1B2A4AL,
+    "Royal Blue" to 0xFF1D4ED8L,
+    "Crimson" to 0xFFDC2626L,
+    "Forest Green" to 0xFF15803DL,
+    "Purple" to 0xFF6D28D9L,
+    "Brown" to 0xFF78350FL,
+    "Slate" to 0xFF475569L
+)
+
+/**
+ * 3. FILL & SIGN MODE — Ink Color & Size picker, Form Text, Check, Cross, Dot, Circle, Box, Line,
+ * Today's Date, Color Stamps, and Reusable Signature & Initials.
  */
 @Composable
 fun FillSignModeBottomBar(
     activeTool: EditorToolMode,
+    activeColorArgb: Long,
+    activeStrokeWidth: Float,
+    savedSignatureJson: String = "",
+    savedInitialsJson: String = "",
     onSelectTool: (EditorToolMode) -> Unit,
+    onSelectColor: (Long) -> Unit,
+    onSelectStrokeWidth: (Float) -> Unit,
     onAddSignatureClick: () -> Unit,
-    onAddInitialsClick: () -> Unit
+    onAddInitialsClick: () -> Unit,
+    onPlaceSavedSignature: () -> Unit = {},
+    onPlaceSavedInitials: () -> Unit = {},
+    onClearSavedSignature: () -> Unit = {},
+    onClearSavedInitials: () -> Unit = {},
+    onOpenStampPicker: () -> Unit = {}
 ) {
-    var showSignatureSheet by remember { mutableStateOf(false) }
+    var openTray by remember { mutableStateOf<String?>(null) } // "color" | "signature" | null
     val barBg = MaterialTheme.colorScheme.surface
     val sheetBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val accent = MaterialTheme.colorScheme.primary
     val ink = MaterialTheme.colorScheme.onSurface
     val dividerColor = MaterialTheme.colorScheme.outlineVariant
+    val solidInkColor = Color((activeColorArgb or 0xFF000000L).toInt())
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(barBg)
     ) {
-        AnimatedVisibility(visible = showSignatureSheet) {
+        AnimatedVisibility(visible = openTray == "color") {
+            FillSignColorAndSizePanel(
+                activeColorArgb = activeColorArgb,
+                activeStrokeWidth = activeStrokeWidth,
+                onSelectColor = onSelectColor,
+                onSelectStrokeWidth = onSelectStrokeWidth,
+                onClose = { openTray = null }
+            )
+        }
+        AnimatedVisibility(visible = openTray == "signature") {
             Surface(
                 color = sheetBg,
                 tonalElevation = 0.dp,
@@ -403,8 +450,8 @@ fun FillSignModeBottomBar(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -414,22 +461,58 @@ fun FillSignModeBottomBar(
                             .clip(CircleShape)
                             .background(ink.copy(alpha = 0.3f))
                     )
-                    DashedActionCard(
-                        label = "Add signature",
-                        testTag = "fillsign_add_signature_card",
-                        onClick = {
-                            showSignatureSheet = false
-                            onAddSignatureClick()
-                        }
-                    )
-                    DashedActionCard(
-                        label = "Add initials",
-                        testTag = "fillsign_add_initials_card",
-                        onClick = {
-                            showSignatureSheet = false
-                            onAddInitialsClick()
-                        }
-                    )
+                    if (savedSignatureJson.isNotBlank()) {
+                        SavedSignatureCard(
+                            label = "Tap to place saved signature",
+                            presetJson = savedSignatureJson,
+                            inkColor = solidInkColor,
+                            testTag = "fillsign_place_saved_signature",
+                            onPlace = {
+                                openTray = null
+                                onPlaceSavedSignature()
+                            },
+                            onCreateNew = {
+                                openTray = null
+                                onAddSignatureClick()
+                            },
+                            onDelete = onClearSavedSignature
+                        )
+                    } else {
+                        DashedActionCard(
+                            label = "Add signature",
+                            testTag = "fillsign_add_signature_card",
+                            onClick = {
+                                openTray = null
+                                onAddSignatureClick()
+                            }
+                        )
+                    }
+                    if (savedInitialsJson.isNotBlank()) {
+                        SavedSignatureCard(
+                            label = "Tap to place saved initials",
+                            presetJson = savedInitialsJson,
+                            inkColor = solidInkColor,
+                            testTag = "fillsign_place_saved_initials",
+                            onPlace = {
+                                openTray = null
+                                onPlaceSavedInitials()
+                            },
+                            onCreateNew = {
+                                openTray = null
+                                onAddInitialsClick()
+                            },
+                            onDelete = onClearSavedInitials
+                        )
+                    } else {
+                        DashedActionCard(
+                            label = "Add initials",
+                            testTag = "fillsign_add_initials_card",
+                            onClick = {
+                                openTray = null
+                                onAddInitialsClick()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -437,38 +520,51 @@ fun FillSignModeBottomBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceEvenly
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            ColorCircleToggleButton(
+                colorArgb = activeColorArgb or 0xFF000000L,
+                expanded = openTray == "color",
+                testTag = "fillsign_color_toggle",
+                onClick = { openTray = if (openTray == "color") null else "color" }
+            )
+            VerticalDivider(
+                color = dividerColor,
+                modifier = Modifier
+                    .height(24.dp)
+                    .padding(horizontal = 2.dp)
+            )
             ModeIconButton(
                 icon = Icons.Default.TextFields,
                 contentDescription = "Add form text",
-                selected = activeTool == EditorToolMode.FORM_FIELD && !showSignatureSheet,
+                selected = activeTool == EditorToolMode.FORM_FIELD && openTray == null,
                 testTag = "fillsign_text",
                 onClick = {
-                    showSignatureSheet = false
+                    openTray = null
                     onSelectTool(EditorToolMode.FORM_FIELD)
-                }
-            )
-            ModeIconButton(
-                icon = Icons.Default.Close,
-                contentDescription = "Add Cross mark",
-                selected = activeTool == EditorToolMode.FORM_CROSS && !showSignatureSheet,
-                testTag = "fillsign_cross",
-                onClick = {
-                    showSignatureSheet = false
-                    onSelectTool(EditorToolMode.FORM_CROSS)
                 }
             )
             ModeIconButton(
                 icon = Icons.Default.Check,
                 contentDescription = "Add Checkmark",
-                selected = activeTool == EditorToolMode.FORM_CHECK && !showSignatureSheet,
+                selected = activeTool == EditorToolMode.FORM_CHECK && openTray == null,
                 testTag = "fillsign_check",
                 onClick = {
-                    showSignatureSheet = false
+                    openTray = null
                     onSelectTool(EditorToolMode.FORM_CHECK)
+                }
+            )
+            ModeIconButton(
+                icon = Icons.Default.Close,
+                contentDescription = "Add Cross mark",
+                selected = activeTool == EditorToolMode.FORM_CROSS && openTray == null,
+                testTag = "fillsign_cross",
+                onClick = {
+                    openTray = null
+                    onSelectTool(EditorToolMode.FORM_CROSS)
                 }
             )
             Box(
@@ -477,11 +573,11 @@ fun FillSignModeBottomBar(
                     .size(42.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(
-                        if (activeTool == EditorToolMode.FORM_DOT && !showSignatureSheet)
+                        if (activeTool == EditorToolMode.FORM_DOT && openTray == null)
                             accent.copy(alpha = 0.22f) else Color.Transparent
                     )
                     .clickable {
-                        showSignatureSheet = false
+                        openTray = null
                         onSelectTool(EditorToolMode.FORM_DOT)
                     }
                     .testTag("fillsign_dot")
@@ -491,41 +587,293 @@ fun FillSignModeBottomBar(
                         .size(8.dp)
                         .clip(CircleShape)
                         .background(
-                            if (activeTool == EditorToolMode.FORM_DOT && !showSignatureSheet)
+                            if (activeTool == EditorToolMode.FORM_DOT && openTray == null)
                                 accent else ink
                         )
                 )
             }
             ModeIconButton(
+                icon = Icons.Default.RadioButtonUnchecked,
+                contentDescription = "Add Circle mark",
+                selected = activeTool == EditorToolMode.FORM_OVAL_MARK && openTray == null,
+                testTag = "fillsign_circle",
+                onClick = {
+                    openTray = null
+                    onSelectTool(EditorToolMode.FORM_OVAL_MARK)
+                }
+            )
+            ModeIconButton(
                 icon = Icons.Default.CropSquare,
                 contentDescription = "Add Box mark",
-                selected = activeTool == EditorToolMode.FORM_CIRCLE_MARK && !showSignatureSheet,
+                selected = activeTool == EditorToolMode.FORM_CIRCLE_MARK && openTray == null,
                 testTag = "fillsign_box",
                 onClick = {
-                    showSignatureSheet = false
+                    openTray = null
                     onSelectTool(EditorToolMode.FORM_CIRCLE_MARK)
                 }
             )
             ModeIconButton(
                 icon = Icons.Default.HorizontalRule,
                 contentDescription = "Add Line mark",
-                selected = activeTool == EditorToolMode.FORM_LINE_MARK && !showSignatureSheet,
+                selected = activeTool == EditorToolMode.FORM_LINE_MARK && openTray == null,
                 testTag = "fillsign_line",
                 onClick = {
-                    showSignatureSheet = false
+                    openTray = null
                     onSelectTool(EditorToolMode.FORM_LINE_MARK)
+                }
+            )
+            ModeIconButton(
+                icon = Icons.Default.CalendarToday,
+                contentDescription = "Insert Today's Date",
+                selected = activeTool == EditorToolMode.FORM_DATE && openTray == null,
+                testTag = "fillsign_date",
+                onClick = {
+                    openTray = null
+                    onSelectTool(EditorToolMode.FORM_DATE)
+                }
+            )
+            ModeIconButton(
+                icon = Icons.Default.Verified,
+                contentDescription = "Add Stamp",
+                selected = activeTool == EditorToolMode.STAMP && openTray == null,
+                testTag = "fillsign_stamp",
+                onClick = {
+                    openTray = null
+                    onSelectTool(EditorToolMode.STAMP)
+                    onOpenStampPicker()
                 }
             )
             ModeIconButton(
                 icon = Icons.Default.Draw,
                 contentDescription = "Signature & Initials",
-                selected = showSignatureSheet || activeTool == EditorToolMode.SIGNATURE,
+                selected = openTray == "signature" || activeTool == EditorToolMode.SIGNATURE,
                 testTag = "fillsign_signature",
                 onClick = {
-                    showSignatureSheet = !showSignatureSheet
+                    openTray = if (openTray == "signature") null else "signature"
                     onSelectTool(EditorToolMode.SIGNATURE)
                 }
             )
+        }
+    }
+}
+
+@Composable
+internal fun FillSignColorAndSizePanel(
+    activeColorArgb: Long,
+    activeStrokeWidth: Float,
+    onSelectColor: (Long) -> Unit,
+    onSelectStrokeWidth: (Float) -> Unit,
+    onClose: () -> Unit
+) {
+    val sheetBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val ink = MaterialTheme.colorScheme.onSurface
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    val accent = MaterialTheme.colorScheme.primary
+    val activeRgb = extractRgb24(activeColorArgb)
+
+    Surface(
+        color = sheetBg,
+        tonalElevation = 0.dp,
+        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "Ink color & size",
+                    color = ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Close color picker", tint = ink)
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FILL_SIGN_INK_COLORS.forEach { (name, argb) ->
+                    val isSelected = extractRgb24(argb) == activeRgb
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .border(
+                                width = if (isSelected) 2.5.dp else 1.dp,
+                                color = if (isSelected) accent else MaterialTheme.colorScheme.outlineVariant,
+                                shape = CircleShape
+                            )
+                            .padding(3.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb.toInt()))
+                            .clickable { onSelectColor(argb) }
+                            .testTag("fillsign_color_${name.lowercase().replace(' ', '_')}")
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = name,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Size", color = subtle, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.width(4.dp))
+                listOf("Small" to 3.5f, "Medium" to 6f, "Large" to 9.5f).forEach { (lbl, w) ->
+                    val selected = kotlin.math.abs(activeStrokeWidth - w) < 1.5f
+                    Surface(
+                        onClick = { onSelectStrokeWidth(w) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (selected) accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) accent else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("fillsign_size_${lbl.lowercase()}")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 7.dp)
+                        ) {
+                            Text(
+                                lbl,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) accent else ink
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SavedSignatureCard(
+    label: String,
+    presetJson: String,
+    inkColor: Color,
+    testTag: String,
+    onPlace: () -> Unit,
+    onCreateNew: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val parsed = remember(presetJson) {
+        runCatching { JSONObject(presetJson) }.getOrNull()
+    }
+    val kind = parsed?.optString("kind", "vector") ?: "vector"
+    val strokes = remember(presetJson) {
+        if (kind == "vector") {
+            val raw = parsed?.optString("strokes", "") ?: presetJson
+            PdfCoreEngine.parseNormalizedStrokes(raw)
+        } else emptyList()
+    }
+    val typedText = parsed?.optString("text", "") ?: ""
+    val typedFont = parsed?.optString("font", "SERIF") ?: "SERIF"
+    val typedItalic = parsed?.optBoolean("italic", true) ?: true
+
+    Surface(
+        onClick = onPlace,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .width(126.dp)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.White)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
+                    .padding(6.dp)
+            ) {
+                if (kind == "typed" && typedText.isNotBlank()) {
+                    val ff = when (typedFont) {
+                        "MONO" -> FontFamily.Monospace
+                        "SANS" -> FontFamily.SansSerif
+                        else -> FontFamily.Serif
+                    }
+                    Text(
+                        text = typedText,
+                        color = inkColor,
+                        fontFamily = ff,
+                        fontStyle = if (typedItalic) FontStyle.Italic else FontStyle.Normal,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        strokes.forEach { stroke ->
+                            if (stroke.size >= 2) {
+                                val p = Path().apply {
+                                    moveTo(stroke[0].first * size.width, stroke[0].second * size.height)
+                                    for (i in 1 until stroke.size) {
+                                        lineTo(stroke[i].first * size.width, stroke[i].second * size.height)
+                                    }
+                                }
+                                drawPath(
+                                    path = p,
+                                    color = inkColor,
+                                    style = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    label,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2
+                )
+            }
+            TextButton(onClick = onCreateNew) {
+                Text("New", fontSize = 12.sp)
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.Default.Delete,
+                    contentDescription = "Delete saved signature",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
