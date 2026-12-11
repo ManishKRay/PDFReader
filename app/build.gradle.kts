@@ -108,6 +108,7 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.androidx.biometric)
   implementation(libs.mlkit.text.recognition)
+  implementation(libs.mlkit.translate)
   implementation(libs.play.services.auth)
   // implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)

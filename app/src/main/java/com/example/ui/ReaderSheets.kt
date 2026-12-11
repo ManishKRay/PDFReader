@@ -442,18 +442,12 @@ internal fun ReaderOptionsBottomSheet(
     onOpenEditPdf: () -> Unit,
     onOpenExportAs: () -> Unit,
     onCompressPdf: () -> Unit,
-    onCombineFiles: () -> Unit,
     onSetPassword: () -> Unit,
     onSetAsDefaultViewer: () -> Unit,
     onOpenNewWindow: () -> Unit,
     onTranslateWholePdf: () -> Unit,
     onToggleAutoScroll: () -> Unit,
-    onRunOcr: () -> Unit,
-    onFlattenPdf: () -> Unit,
     onReadAloud: () -> Unit,
-    onAskAi: () -> Unit,
-    onCreateStudyGuide: () -> Unit,
-    onGeneratePodcast: () -> Unit,
     onSaveCopy: () -> Unit,
     onSaveToGoogleDrive: () -> Unit,
     onDismiss: () -> Unit
@@ -533,31 +527,21 @@ internal fun ReaderOptionsBottomSheet(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                // PDF Edit & Tools (matches screenshot)
+                // PDF Edit & Tools
                 SheetActionRow(Icons.Default.Edit, "Edit PDF", tag = "menu_edit_pdf") { onDismiss(); onOpenEditPdf() }
                 SheetActionRow(Icons.Default.FileDownload, "Export as...", tag = "menu_export_as") { onDismiss(); onOpenExportAs() }
                 SheetActionRow(Icons.Default.Compress, "Compress PDF", tag = "menu_compress_pdf") { onDismiss(); onCompressPdf() }
-                SheetActionRow(Icons.Default.MergeType, "Combine files", tag = "menu_combine_files") { onDismiss(); onCombineFiles() }
                 SheetActionRow(Icons.Default.Lock, "Set password", tag = "menu_set_password") { onDismiss(); onSetPassword() }
                 SheetActionRow(Icons.Default.Translate, "Translate whole PDF", tag = "menu_translate_pdf") { onDismiss(); onTranslateWholePdf() }
-                SheetActionRow(Icons.Default.DocumentScanner, "Recognize text (OCR)", tag = "menu_ocr") { onDismiss(); onRunOcr() }
+                SheetActionRow(Icons.Default.Headphones, "Read aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
                 SheetActionRow(Icons.Default.Fullscreen, "Full-Screen View", tag = "menu_fullscreen") { onDismiss(); onToggleFullScreen() }
                 SheetActionRow(Icons.Default.Abc, "Vocabulary Vault", hasChevron = true, tag = "menu_vocab") { onDismiss(); onOpenVocabulary() }
                 SheetActionRow(Icons.Default.OpenInNew, "Open another PDF window", tag = "menu_new_window") { onDismiss(); onOpenNewWindow() }
                 SheetActionRow(Icons.Default.SwapVert, if (isAutoScrolling) "Stop Auto-Scroll" else "Hands-Free Auto-Scroll", tag = "menu_autoscroll") { onDismiss(); onToggleAutoScroll() }
-                SheetActionRow(Icons.Default.Layers, "Flatten PDF", tag = "menu_flatten") { onDismiss(); onFlattenPdf() }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                // Default Viewer, AI & Cloud Save (matches screenshot)
                 SheetActionRow(Icons.Default.PictureAsPdf, "Set as default viewer", tag = "menu_default_viewer") { onDismiss(); onSetAsDefaultViewer() }
-                SheetActionRow(Icons.Default.MenuBook, "Create a Study guide", tag = "menu_study_guide") { onDismiss(); onCreateStudyGuide() }
-                SheetActionRow(Icons.Default.Headphones, "Read aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
-                SheetActionRow(Icons.Default.AutoAwesome, "Ask AI Assistant", tag = "menu_ask_ai") { onDismiss(); onAskAi() }
-                SheetActionRow(Icons.Default.Podcasts, "Generate podcast", tag = "menu_podcast") { onDismiss(); onGeneratePodcast() }
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
                 SheetActionRow(Icons.Default.ContentCopy, "Save a copy", tag = "menu_save_copy") { onDismiss(); onSaveCopy() }
                 SheetActionRow(
                     icon = if (isDriveBacked) Icons.Default.CloudDone else Icons.Default.CloudUpload,
@@ -705,98 +689,17 @@ internal fun ReaderExportAsSheet(
 }
 
 @Composable
-internal fun ReaderCombineFilesDialog(
-    activeDoc: DocumentEntity,
-    allDocuments: List<DocumentEntity>,
-    onConfirmCombine: (List<Long>, String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val candidates = remember(allDocuments, activeDoc.id) {
-        allDocuments.filter { it.id != activeDoc.id && it.format == "PDF" && !it.isPasswordLocked }
-    }
-    var selectedIds by remember { mutableStateOf(setOf<Long>()) }
-    var outputTitle by remember { mutableStateOf("${activeDoc.title}_Combined") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text("Combine with \"${activeDoc.title}\"", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = outputTitle,
-                    onValueChange = { outputTitle = it },
-                    label = { Text("Combined PDF name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (candidates.isEmpty()) {
-                    Text(
-                        "Add another PDF to your library to combine files.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
-                        items(candidates, key = { it.id }) { doc ->
-                            val checked = doc.id in selectedIds
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        selectedIds = if (checked) selectedIds - doc.id else selectedIds + doc.id
-                                    }
-                                    .padding(vertical = 4.dp)
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = {
-                                        selectedIds = if (checked) selectedIds - doc.id else selectedIds + doc.id
-                                    }
-                                )
-                                Text(
-                                    doc.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = selectedIds.isNotEmpty() && outputTitle.isNotBlank(),
-                onClick = {
-                    onConfirmCombine(listOf(activeDoc.id) + selectedIds.toList(), outputTitle.trim())
-                    onDismiss()
-                }
-            ) {
-                Text("Combine")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
 internal fun ReaderSetPasswordDialog(
     docTitle: String,
     onConfirmPassword: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var password by remember { mutableStateOf("") }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         title = { Text("Set PDF password") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "Encrypt \"$docTitle\" with AES-256 password protection.",
                     style = MaterialTheme.typography.bodySmall,
@@ -807,6 +710,8 @@ internal fun ReaderSetPasswordDialog(
                     onValueChange = { password = it },
                     label = { Text("Password") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -815,6 +720,7 @@ internal fun ReaderSetPasswordDialog(
         confirmButton = {
             Button(
                 enabled = password.length >= 4,
+                shape = RoundedCornerShape(12.dp),
                 onClick = {
                     onConfirmPassword(password)
                     onDismiss()
@@ -871,16 +777,9 @@ private data class ColoredToolTile(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderMoreToolsSheet(
-    onOpenAiAssistant: () -> Unit,
-    onOpenSummary: () -> Unit,
     onTranslateWholePdf: () -> Unit,
-    onOpenStudyGuide: () -> Unit,
-    onOpenMindMap: () -> Unit,
-    onOpenQuiz: () -> Unit,
-    onGeneratePodcast: () -> Unit,
     onReadAloud: () -> Unit,
     onEditPdf: () -> Unit,
-    onRunOcr: () -> Unit,
     onOpenNewWindow: () -> Unit,
     onOpenViewSettings: () -> Unit,
     onOpenVocabulary: () -> Unit,
@@ -892,14 +791,7 @@ internal fun ReaderMoreToolsSheet(
         ColoredToolTile("Full Screen", Icons.Default.Fullscreen, Color(0xFF6366F1)) { onDismiss(); onToggleFullScreen() },
         ColoredToolTile("Read Aloud", Icons.Default.Headphones, Color(0xFF3B82F6)) { onDismiss(); onReadAloud() },
         ColoredToolTile("Translate", Icons.Default.Translate, Color(0xFF38BDF8)) { onDismiss(); onTranslateWholePdf() },
-        ColoredToolTile("AI Assistant", Icons.Default.AutoAwesome, Color(0xFF7B8CFF)) { onDismiss(); onOpenAiAssistant() },
-        ColoredToolTile("Summary", Icons.Default.Summarize, Color(0xFF5D9BFF)) { onDismiss(); onOpenSummary() },
-        ColoredToolTile("Study Guide", Icons.Default.MenuBook, Color(0xFFE5738F)) { onDismiss(); onOpenStudyGuide() },
-        ColoredToolTile("Mind Map", Icons.Default.AccountTree, Color(0xFFA3E635)) { onDismiss(); onOpenMindMap() },
-        ColoredToolTile("Create Quiz", Icons.Default.Quiz, Color(0xFF34D399)) { onDismiss(); onOpenQuiz() },
-        ColoredToolTile("Podcast", Icons.Default.Podcasts, Color(0xFFA78BFA)) { onDismiss(); onGeneratePodcast() },
         ColoredToolTile("Edit PDF", Icons.Default.Edit, Color(0xFFEC4899)) { onDismiss(); onEditPdf() },
-        ColoredToolTile("OCR Text", Icons.Default.DocumentScanner, Color(0xFF22C55E)) { onDismiss(); onRunOcr() },
         ColoredToolTile("Split Window", Icons.Default.OpenInNew, Color(0xFFF59E0B)) { onDismiss(); onOpenNewWindow() },
         ColoredToolTile("View Mode", Icons.Default.AutoStories, Color(0xFF94A3B8)) { onDismiss(); onOpenViewSettings() }
     )

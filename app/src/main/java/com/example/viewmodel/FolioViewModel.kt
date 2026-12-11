@@ -7,7 +7,9 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.ExtractedKeyWord
+import com.example.ai.OnDeviceTranslator
 import com.example.ai.PdfAiService
+import com.example.ai.isFirebaseInitialized
 import com.example.audio.AudiobookController
 import com.example.audio.AudiobookState
 import com.example.audio.VoiceNoteRecorder
@@ -1041,21 +1043,44 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, doc), pageIndex, targetWidthPx = 1040)
                 } else null
 
+            val firebaseReady = isFirebaseInitialized(appContext)
+
             // For PDFs: preserve exact original PDF formatting by translating line-level blocks
             // and drawing opaque paper-matched translated overlays directly on top of each line!
             if (doc.format == DocFormat.PDF.name && pageBmp != null) {
                 val detectedBlocks = PdfCoreEngine.detectTextLineBlocks(pageBmp)
                 if (detectedBlocks.isNotEmpty()) {
-                    val translationMap = try {
-                        aiService.translatePageBlocks(
-                            blocks = detectedBlocks.map { it.id to it.originalText },
-                            targetLanguageName = targetLang.displayName
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Block translation failed, falling back to full-page stream", e)
+                    val blockPairs = detectedBlocks.map { it.id to it.originalText }
+                    var translationMap = if (firebaseReady) {
+                        try {
+                            aiService.translatePageBlocks(
+                                blocks = blockPairs,
+                                targetLanguageName = targetLang.displayName
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Cloud block translation unavailable, switching to ML Kit on-device translator", e)
+                            emptyMap()
+                        }
+                    } else {
                         emptyMap()
+                    }
+                    if (translationMap.isEmpty()) {
+                        _readerState.update {
+                            it.copy(
+                                isTranslatingWholeView = true,
+                                translationProgressLabel = "On-device ${targetLang.displayName} translation (page ${pageIndex + 1})…"
+                            )
+                        }
+                        translationMap = try {
+                            OnDeviceTranslator.translateBlocks(blockPairs, targetLang)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "On-device block translation failed", e)
+                            emptyMap()
+                        }
                     }
                     // Only accept & cache block overlay if we actually translated lines (never cache untranslated text!)
                     val translatedCount = detectedBlocks.count { block ->
@@ -1095,16 +1120,31 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val translated = aiService.translatePdfPageStream(
-                pageText = pageText,
-                targetLanguageName = targetLang.displayName,
-                pageBitmap = pageBmp
-            ) { partial ->
-                if (_readerState.value.activeDocId == doc.id && _readerState.value.isWholeViewTranslated) {
-                    _readerState.update { rs ->
-                        rs.copy(translatedPages = rs.translatedPages + (pageIndex to partial))
+            val translated = if (firebaseReady) {
+                try {
+                    aiService.translatePdfPageStream(
+                        pageText = pageText,
+                        targetLanguageName = targetLang.displayName,
+                        pageBitmap = pageBmp
+                    ) { partial ->
+                        if (_readerState.value.activeDocId == doc.id && _readerState.value.isWholeViewTranslated) {
+                            _readerState.update { rs ->
+                                rs.copy(translatedPages = rs.translatedPages + (pageIndex to partial))
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (pageText.isNotBlank()) {
+                        Log.w(TAG, "Cloud page translation unavailable, falling back to ML Kit on-device translator", e)
+                        OnDeviceTranslator.translateText(pageText, targetLang)
+                    } else {
+                        throw e
                     }
                 }
+            } else {
+                OnDeviceTranslator.translateText(pageText, targetLang)
             }
 
             if (translated.isNotBlank()) {
@@ -2427,24 +2467,36 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // 2. Enrich or complete with Gemini AI online dictionary
-        val aiRes = try {
-            aiService.lookupWordOnline(cleanedWord, contextSnippet, lang.displayName)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Gemini online dictionary lookup failed for '$cleanedWord'", e)
-            null
-        }
+        // 2. Enrich or complete with Gemini AI online dictionary (when Firebase is configured)
+        val aiRes = if (isFirebaseInitialized(appContext)) {
+            try {
+                aiService.lookupWordOnline(cleanedWord, contextSnippet, lang.displayName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini online dictionary lookup failed for '$cleanedWord'", e)
+                null
+            }
+        } else null
 
         val finalEnglish = internetRes?.englishMeaning?.takeIf { it.isNotBlank() }
             ?: aiRes?.englishMeaning?.takeIf { it.isNotBlank() && !it.contains("not found", ignoreCase = true) }
             ?: ""
-        val finalTranslated = internetRes?.translatedMeaning?.takeIf {
+        var finalTranslated = internetRes?.translatedMeaning?.takeIf {
             it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
         } ?: aiRes?.translatedMeaning?.takeIf {
             it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
         } ?: ""
+
+        if (finalTranslated.isBlank() && lang != SupportedLanguage.ENGLISH) {
+            finalTranslated = try {
+                OnDeviceTranslator.translateText(cleanedWord, lang)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                ""
+            }
+        }
 
         if (finalEnglish.isBlank() && finalTranslated.isBlank()) {
             return null
@@ -2655,7 +2707,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI chat failed", e)
-                _aiPanelState.value = AiPanelState.Error(e.localizedMessage ?: "AI chat failed.")
+                val friendly = if (!isFirebaseInitialized(appContext) || e.message?.contains("FirebaseApp", ignoreCase = true) == true) {
+                    "Firebase config (google-services.json) is missing in this APK build. Add GOOGLE_SERVICES_JSON in GitHub Secrets and rebuild to enable AI Chat."
+                } else {
+                    e.localizedMessage ?: "AI chat failed."
+                }
+                _aiPanelState.value = AiPanelState.Error(friendly)
             }
         }
     }
@@ -2679,8 +2736,19 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun runAiTranslate() {
         val lang = settings.value.language
         runSingleAiTool("Translation (${lang.displayName})") { _, text ->
-            aiService.translatePassageStream(text, lang.displayName) { partial ->
-                _aiPanelState.value = AiPanelState.Streaming("Translation (${lang.displayName})", partial)
+            if (isFirebaseInitialized(appContext)) {
+                try {
+                    aiService.translatePassageStream(text, lang.displayName) { partial ->
+                        _aiPanelState.value = AiPanelState.Streaming("Translation (${lang.displayName})", partial)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cloud passage translation unavailable, falling back to ML Kit on-device translator", e)
+                    OnDeviceTranslator.translateText(text, lang)
+                }
+            } else {
+                OnDeviceTranslator.translateText(text, lang)
             }
         }
     }
@@ -2791,7 +2859,12 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "$title failed", e)
-                _aiPanelState.value = AiPanelState.Error(e.localizedMessage ?: "$title failed.")
+                val friendly = if (!isFirebaseInitialized(appContext) || e.message?.contains("FirebaseApp", ignoreCase = true) == true) {
+                    "Firebase config (google-services.json) is missing in this APK build. Add GOOGLE_SERVICES_JSON in GitHub Secrets and rebuild to enable $title."
+                } else {
+                    e.localizedMessage ?: "$title failed."
+                }
+                _aiPanelState.value = AiPanelState.Error(friendly)
             }
         }
     }

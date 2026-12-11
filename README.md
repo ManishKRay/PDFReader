@@ -1,13 +1,13 @@
 # FolioPDF
 
-**FolioPDF** is an Android PDF reader, inline PDF editor, AI study studio, vocabulary vault, and Google Drive-synced document library built with **Kotlin**, **Jetpack Compose**, and **Material 3**.
+**FolioPDF** is an Android PDF reader, inline PDF editor, translator, vocabulary vault, and Google Drive-synced document library built with **Kotlin**, **Jetpack Compose**, and **Material 3**.
 
 ---
 
 ## Key Features
 
 ### PDF Reader & Viewing Modes
-- **Multiple Reading Layouts**: Continuous vertical scroll, single page, horizontal swipe, double-page book spread, and Reading (Reflow) mode.
+- **Multiple Reading Layouts**: Continuous vertical scroll, single page, horizontal swipe, double-page book spread, smooth 1x–4x pinch-to-zoom with panning, and Reading (Reflow) mode.
 - **Eye-Comfort Themes**: Original paper, Warm Sepia, AMOLED Night Mode with warmth slider, Kindle Mode, and Tap-to-Turn pages.
 - **Fast Navigation**: Draggable right-edge page scrollbar thumb, Go-to-Page dialog, visual **Pages** thumbnail grid, Bookmarks & Table of Contents, and in-PDF search with voice search.
 - **Multi-Window & Responsive UI**: Adaptive phone and tablet layouts (Navigation Rail, docked outline panel, and multi-window document support).
@@ -18,14 +18,12 @@
 - **Save to Google Drive**: Upload any local PDF straight from the Reader menu to enable instant multi-device sync.
 
 ### Inline PDF Editor & Annotations
-- **Text Markup**: OCR-assisted Highlight, Underline, and Strikethrough that snap cleanly to text lines on both digital and scanned PDFs.
+- **Text Markup**: Highlight, Underline, and Strikethrough that snap cleanly to text lines on both digital and scanned PDFs.
 - **Editing & Signing**: Inline PDF text editing, freehand pen drawing, shapes, sticky notes, voice notes, stamps, photo insertion, transparent handwritten/image signatures, and Smart Redact.
-- **Comment List & Export**: View all highlights and comments by page and export notes or flattened PDFs.
+- **Comment List & Export**: View all highlights and comments by page and export notes.
 
-### AI Study Studio & Translation
-- **AI Document Assistant**: Interactive Q&A chat grounded in your open document.
-- **Study Generators**: One-tap Summaries, Study Guides, Mind Maps, Quizzes, and Podcast scripts.
-- **Whole-PDF In-Place Translation**: Translate entire PDF pages directly in-place while preserving layout.
+### Whole-PDF In-Place Translation
+- **In-Place Page Translation**: Translate PDF pages directly in-place while preserving layout, powered by automatic Google ML Kit on-device neural translation (with cloud fallback when configured) across 12 languages.
 
 ### Vocabulary Vault & Audiobook Read Aloud
 - **Tap-to-Lookup**: Tap any word inside a PDF for instant definitions, multilingual translations, pronunciation audio, and one-tap saving to your Vocabulary Vault.
@@ -34,7 +32,7 @@
 
 ### Library Organization & PDF Toolkit
 - **Smart Library**: Recent, Starred, Folders, and Google Drive views, plus Pinned Folders, Remove from Recent, Remove Folder, and custom Android home-screen desktop shortcuts for both folders and PDFs.
-- **Built-In PDF Tools**: Compress PDF, Combine/Merge PDFs, Split/Organize pages, Export as Word (`.docx`) / Text (`.txt`) / Highlights, Images to PDF, Watermark, Header/Footer, Bates Numbering, Document Compare, AES-256 Password Protection, Save a Copy, Print, and Set as Default Viewer.
+- **Focused PDF Tools**: Edit PDF, Organize / Split pages, Compress PDF, Export as Word (`.docx`) / Text (`.txt`) / Highlights, Images to PDF, AES-256 Password Protection, Save a Copy, Print, and Set as Default Viewer.
 
 ---
 
@@ -45,7 +43,7 @@
 - **Architecture**: MVVM (`ViewModel`, `StateFlow`, `Flow`, Repository pattern)
 - **Local Persistence**: Room Database (KSP) with non-destructive migrations & Jetpack DataStore Preferences
 - **Cloud Sync**: Google Drive REST API v3 + Google Play Services Identity Authorization
-- **AI & On-Device ML**: Firebase AI Logic (Gemini), Firebase App Check, ML Kit Text Recognition (OCR)
+- **On-Device ML**: Google ML Kit On-Device Translation & Text Detection
 - **Media & Images**: Coil Compose, Android `PdfRenderer` & `PdfDocument`, Android Text-to-Speech
 
 ---
@@ -88,3 +86,6 @@ app/src/main/java/com/example/
    ```bash
    ./gradlew :app:assembleRelease
    ```
+
+### GitHub Actions Automated APK Builds
+The workflow in `.github/workflows/build-apk.yml` automatically signs debug builds with `debug.keystore.base64` (matching Google Drive OAuth SHA-1). To enable cloud Firebase AI features in GitHub Releases as well, add your `app/google-services.json` contents (raw or base64) as a repository secret named `GOOGLE_SERVICES_JSON`.

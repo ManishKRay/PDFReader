@@ -561,7 +561,7 @@ internal fun DualPdfPickerDialog(
     onDismiss: () -> Unit
 ) {
     val unlockedDocs = remember(documents) { documents.filter { !it.isPasswordLocked } }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Open Two PDFs in One Window") },
         text = {

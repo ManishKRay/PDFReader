@@ -20,6 +20,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,12 +34,16 @@ import androidx.compose.material.icons.filled.Abc
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -64,8 +69,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.data.DocumentEntity
 import com.example.engine.GoogleDriveEngine
-import com.example.engine.SecurityBackupEngine
-import com.example.ui.AiAssistantBottomSheet
 import com.example.ui.AudiobookBottomSheet
 import com.example.ui.HomeLibraryScreen
 import com.example.ui.ReaderWorkspaceScreen
@@ -191,8 +194,6 @@ private fun FolioAppShell(
     val annotations by viewModel.activeAnnotations.collectAsStateWithLifecycle()
     val bookmarks by viewModel.activeBookmarks.collectAsStateWithLifecycle()
     val voiceNotes by viewModel.activeVoiceNotes.collectAsStateWithLifecycle()
-    val chatMessages by viewModel.activeChatMessages.collectAsStateWithLifecycle()
-    val aiPanelState by viewModel.aiPanelState.collectAsStateWithLifecycle()
     val wordLookup by viewModel.wordLookup.collectAsStateWithLifecycle()
     val vocabWords by viewModel.allVocabWords.collectAsStateWithLifecycle()
     val audioState by viewModel.audiobookState.collectAsStateWithLifecycle()
@@ -200,13 +201,11 @@ private fun FolioAppShell(
     val docThumbnails by viewModel.docThumbnails.collectAsStateWithLifecycle()
     val savedScrollOffsets by viewModel.savedScrollOffsets.collectAsStateWithLifecycle()
     val returnToReaderFromVocab by viewModel.returnToReaderFromVocab.collectAsStateWithLifecycle()
-    val compareResult by viewModel.compareResult.collectAsStateWithLifecycle()
     val downloadedFontIds by viewModel.downloadedFontIds.collectAsStateWithLifecycle()
     val downloadingFontId by viewModel.downloadingFontId.collectAsStateWithLifecycle()
     val driveState by viewModel.driveState.collectAsStateWithLifecycle()
     val vocabOnlineLookup by viewModel.vocabOnlineLookup.collectAsStateWithLifecycle()
 
-    var showAiSheet by remember { mutableStateOf(false) }
     var showAudiobookSheet by remember { mutableStateOf(false) }
     var pendingScanBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cameraCaptureFile by remember { mutableStateOf<File?>(null) }
@@ -259,16 +258,26 @@ private fun FolioAppShell(
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+        if (result.data != null) {
             try {
                 val authResult = Identity.getAuthorizationClient(activity)
                     .getAuthorizationResultFromIntent(result.data)
                 val token = authResult.accessToken
                 if (!token.isNullOrBlank()) {
                     viewModel.onDriveAccessTokenAcquired(token)
-                } else {
+                } else if (result.resultCode == Activity.RESULT_OK) {
                     viewModel.onDriveAuthFailed("Could not obtain Google Drive access token.")
+                } else {
+                    viewModel.onDriveAuthFailed("Google Drive sign-in cancelled.")
                 }
+            } catch (e: ApiException) {
+                val detail = when (e.statusCode) {
+                    10 -> "App signing SHA-1 mismatch (code 10). Reinstall the properly signed APK."
+                    7 -> "Network error while signing in to Google Drive."
+                    16 -> "Google Drive sign-in cancelled."
+                    else -> "Google Drive sign-in error (code ${e.statusCode}): ${e.statusMessage ?: "try again"}"
+                }
+                viewModel.onDriveAuthFailed(detail)
             } catch (e: Exception) {
                 viewModel.onDriveAuthFailed("Google Drive sign-in failed: ${e.localizedMessage ?: "unknown"}")
             }
@@ -509,7 +518,23 @@ private fun FolioAppShell(
 
         Scaffold(
             contentWindowInsets = if (isFullScreenActive) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(hostState = snackbarHostState) { snackbarData ->
+                    Snackbar(
+                        snackbarData = snackbarData,
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .border(
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                RoundedCornerShape(14.dp)
+                            )
+                    )
+                }
+            },
             bottomBar = {
                 if (!useRail && !hideMainNavBar) {
                     NavigationBar(
@@ -552,11 +577,6 @@ private fun FolioAppShell(
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    val launchAiAction: (() -> Unit) -> Unit = { action ->
-                        viewModel.ensureActiveDocumentForAi()
-                        showAiSheet = true
-                        action()
-                    }
                     when (destination) {
                         MainDestination.LIBRARY -> HomeLibraryScreen(
                             documents = filteredDocs,
@@ -652,13 +672,6 @@ private fun FolioAppShell(
                             onToggleAutoCrop = viewModel::setAutoCrop,
                             onToggleContrast = viewModel::setContrastBoost,
                             onToggleAutoScroll = viewModel::toggleAutoScroll,
-                            onRunOcr = viewModel::runOcrOnCurrentPage,
-                            onOpenAiSheet = { showAiSheet = true },
-                            onRunAiSummary = { launchAiAction(viewModel::runAiSummary) },
-                            onRunAiStudyGuide = { launchAiAction(viewModel::runAiStudyGuide) },
-                            onRunAiMindMap = { launchAiAction(viewModel::runAiMindMap) },
-                            onRunAiQuiz = { launchAiAction(viewModel::runAiQuiz) },
-                            onRunAiPodcast = { launchAiAction(viewModel::runAiPodcast) },
                             onOpenAudiobookSheet = {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -709,11 +722,9 @@ private fun FolioAppShell(
                             onDeleteVoiceNote = viewModel::deleteVoiceNote,
                             onAddBookmark = viewModel::addBookmark,
                             onDeleteBookmark = viewModel::deleteBookmark,
-                            onFlattenPdf = viewModel::flattenActivePdf,
                             onExportHighlights = viewModel::exportActiveHighlights,
                             onExportAs = viewModel::convertAndSharePdf,
                             onCompressActivePdf = { doc -> viewModel.compressDocument(doc, 72) },
-                            onCombineFiles = viewModel::mergeDocuments,
                             onSetPasswordActivePdf = viewModel::lockDocumentWithPassword,
                             onSaveCopy = viewModel::saveCopyOfActiveDocument,
                             onSaveToGoogleDrive = { viewModel.saveActiveDocumentToGoogleDrive(launchGoogleDriveAuth) },
@@ -756,12 +767,6 @@ private fun FolioAppShell(
                             documents = allDocs,
                             isBusy = isToolBusy,
                             pendingScanBitmap = pendingScanBitmap,
-                            compareResult = compareResult,
-                            onClearCompareResult = viewModel::clearCompareResult,
-                            onLaunchCameraScan = requestCameraWithPermission,
-                            onPickImageForPerspectiveScan = {
-                                galleryScanLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
                             onDismissScanPreview = { pendingScanBitmap = null },
                             onConfirmScanPerspective = { bmp, corners, enhance, title ->
                                 pendingScanBitmap = null
@@ -770,23 +775,11 @@ private fun FolioAppShell(
                             onPickImagesToPdf = {
                                 imagesToPdfLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
-                            onMergePdfs = viewModel::mergeDocuments,
                             onOrganizeOrSplit = viewModel::organizeOrSplitDocument,
                             onCompressPdf = viewModel::compressDocument,
                             onConvertPdf = viewModel::convertAndSharePdf,
-                            onApplyWatermark = viewModel::applyWatermark,
-                            onApplyHeaderFooter = viewModel::applyHeaderFooter,
-                            onApplyBatesNumbering = viewModel::applyBatesNumbering,
-                            onCompareDocuments = viewModel::compareTwoDocuments,
                             onLockPassword = viewModel::lockDocumentWithPassword,
                             onUnlockPassword = viewModel::unlockDocumentWithPassword,
-                            onCreateZipBackup = viewModel::createAndShareZipBackup,
-                            onLaunchAiAssistant = { launchAiAction {} },
-                            onLaunchAiSummary = { launchAiAction(viewModel::runAiSummary) },
-                            onLaunchStudyGuide = { launchAiAction(viewModel::runAiStudyGuide) },
-                            onLaunchMindMap = { launchAiAction(viewModel::runAiMindMap) },
-                            onLaunchQuiz = { launchAiAction(viewModel::runAiQuiz) },
-                            onLaunchPodcast = { launchAiAction(viewModel::runAiPodcast) },
                             onOpenReaderEdit = {
                                 viewModel.ensureActiveDocumentForAi()
                                 viewModel.navigateTo(MainDestination.READER)
@@ -820,33 +813,6 @@ private fun FolioAppShell(
         }
     }
 
-    if (showAiSheet) {
-        val activeTitle = allDocs.firstOrNull { it.id == readerState.activeDocId }?.title ?: "Document"
-        AiAssistantBottomSheet(
-            documentTitle = activeTitle,
-            language = settings.language,
-            chatMessages = chatMessages,
-            aiState = aiPanelState,
-            onDismiss = { showAiSheet = false },
-            onSendQuestion = viewModel::sendAiChatQuestion,
-            onSummarize = viewModel::runAiSummary,
-            onSimplify = viewModel::runAiSimplify,
-            onTranslate = viewModel::runAiTranslate,
-            onExtractKeyWords = viewModel::runAiExtractKeyWords,
-            onStudyGuide = viewModel::runAiStudyGuide,
-            onMindMap = viewModel::runAiMindMap,
-            onQuiz = viewModel::runAiQuiz,
-            onPodcast = viewModel::runAiPodcast,
-            onSaveExtractedWord = { kw ->
-                viewModel.saveWordToVault(
-                    kw.word, kw.partOfSpeech, kw.englishMeaning, kw.translatedMeaning, kw.topicTag, kw.exampleSentence
-                )
-            },
-            onClearChat = viewModel::clearChatHistory,
-            onClearResult = viewModel::clearAiPanelState
-        )
-    }
-
     if (showAudiobookSheet) {
         val activeDoc = allDocs.firstOrNull { it.id == readerState.activeDocId }
         val coverBmp = activeDoc?.id?.let { docThumbnails[it] } ?: readerState.currentPageBitmap
@@ -855,7 +821,6 @@ private fun FolioAppShell(
             settings = settings,
             documentTitleFallback = activeDoc?.title.orEmpty(),
             coverBitmap = coverBmp,
-            onOpenAiAssistant = { showAiSheet = true },
             onDismiss = { showAudiobookSheet = false },
             onStartPageRead = viewModel::startAudiobookForActivePage,
             onTogglePlayPause = { viewModel.audiobookController.togglePlayPause() },

@@ -119,7 +119,6 @@ fun AudiobookBottomSheet(
     settings: UserSettings,
     documentTitleFallback: String = "",
     coverBitmap: Bitmap? = null,
-    onOpenAiAssistant: () -> Unit = {},
     onDismiss: () -> Unit,
     onStartPageRead: () -> Unit,
     onTogglePlayPause: () -> Unit,
@@ -162,10 +161,6 @@ fun AudiobookBottomSheet(
                 sheetInk = sheetInk,
                 sheetSubtle = sheetSubtle,
                 onCollapse = onDismiss,
-                onOpenAi = {
-                    onDismiss()
-                    onOpenAiAssistant()
-                },
                 onPrimaryPlayPause = {
                     if (audioState.sentences.isEmpty()) {
                         onStartPageRead()
@@ -239,7 +234,6 @@ private fun MinimalistPlayerView(
     sheetInk: Color,
     sheetSubtle: Color,
     onCollapse: () -> Unit,
-    onOpenAi: () -> Unit,
     onPrimaryPlayPause: () -> Unit,
     onPrevSentence: () -> Unit,
     onNextSentence: () -> Unit,
@@ -277,7 +271,7 @@ private fun MinimalistPlayerView(
             .padding(horizontal = 24.dp)
             .padding(bottom = 26.dp)
     ) {
-        // Top Header: Circular Down Chevron + Ask AI Assistant pill
+        // Top Header: Circular Down Chevron
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -294,32 +288,6 @@ private fun MinimalistPlayerView(
                         contentDescription = "Minimize player",
                         tint = sheetInk,
                         modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            Surface(
-                onClick = onOpenAi,
-                shape = RoundedCornerShape(24.dp),
-                color = sheetSurface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.testTag("audiobook_ask_ai_button")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                ) {
-                    Icon(
-                        Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = Color(0xFFE11D48),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        "Ask AI Assistant",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = sheetInk
                     )
                 }
             }

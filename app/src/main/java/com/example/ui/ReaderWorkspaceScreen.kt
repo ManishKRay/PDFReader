@@ -15,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -122,11 +124,13 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -138,11 +142,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -151,6 +157,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -218,13 +225,6 @@ fun ReaderWorkspaceScreen(
     onToggleAutoCrop: (Boolean) -> Unit,
     onToggleContrast: (Boolean) -> Unit,
     onToggleAutoScroll: () -> Unit,
-    onRunOcr: () -> Unit,
-    onOpenAiSheet: () -> Unit,
-    onRunAiSummary: () -> Unit,
-    onRunAiStudyGuide: () -> Unit,
-    onRunAiMindMap: () -> Unit,
-    onRunAiQuiz: () -> Unit,
-    onRunAiPodcast: () -> Unit,
     onOpenAudiobookSheet: () -> Unit,
     onToggleFavoriteActive: (DocumentEntity) -> Unit,
     onOpenToolSection: (ReaderToolSection) -> Unit,
@@ -257,11 +257,9 @@ fun ReaderWorkspaceScreen(
     onDeleteVoiceNote: (VoiceNoteEntity) -> Unit,
     onAddBookmark: (String) -> Unit,
     onDeleteBookmark: (Long) -> Unit,
-    onFlattenPdf: () -> Unit,
     onExportHighlights: () -> Unit,
     onExportAs: (DocumentEntity, String) -> Unit = { _, _ -> },
     onCompressActivePdf: (DocumentEntity) -> Unit = {},
-    onCombineFiles: (List<Long>, String) -> Unit = { _, _ -> },
     onSetPasswordActivePdf: (DocumentEntity, String) -> Unit = { _, _ -> },
     onSaveCopy: () -> Unit = {},
     onSaveToGoogleDrive: () -> Unit = {},
@@ -320,7 +318,6 @@ fun ReaderWorkspaceScreen(
     var showMoreToolsSheet by remember { mutableStateOf(false) }
     var showPagesSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
-    var showCombineDialog by remember { mutableStateOf(false) }
     var showSetPasswordDialog by remember { mutableStateOf(false) }
     var showFullScreenFilterBar by remember { mutableStateOf(false) }
     var showInPdfSearch by remember { mutableStateOf(false) }
@@ -362,7 +359,16 @@ fun ReaderWorkspaceScreen(
         pageCount = { activeDoc.pageCount.coerceAtLeast(1) }
     )
     val coroutineScope = rememberCoroutineScope()
-    var zoomScale by remember { mutableFloatStateOf(1f) }
+    val zoomScaleState = remember(activeDoc.id) { mutableFloatStateOf(1f) }
+    val panOffsetXState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
+    val panOffsetYState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
+    var pdfViewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val zoomScale = zoomScaleState.floatValue
+    val resetPdfZoom: () -> Unit = {
+        zoomScaleState.floatValue = 1f
+        panOffsetXState.floatValue = 0f
+        panOffsetYState.floatValue = 0f
+    }
 
     val activeColorFilterMode = when {
         settings.pdfColorFilter != PdfColorFilterMode.NONE -> settings.pdfColorFilter
@@ -1017,22 +1023,15 @@ fun ReaderWorkspaceScreen(
                             ) {
                                 Column(modifier = Modifier.padding(20.dp)) {
                                     if (!readerState.isFullScreenReader) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                "READING MODE (REFLOW)",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (isAmoledNight || isSepiaFilter) reflowInk.copy(alpha = 0.65f) else MaterialTheme.colorScheme.secondary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            TextButton(onClick = onRunOcr) { Text("OCR") }
-                                        }
+                                        Text(
+                                            "READING MODE (REFLOW)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isAmoledNight || isSepiaFilter) reflowInk.copy(alpha = 0.65f) else MaterialTheme.colorScheme.secondary
+                                        )
                                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = dividerCol)
                                     }
                                     val textBody = readerState.currentPageText.ifBlank {
-                                        "No selectable text cached for this page yet. Tap OCR to extract text from scanned pages."
+                                        "No selectable text available for this page."
                                     }
                                     val paragraphs = remember(textBody) { textBody.split("\n\n") }
                                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1061,7 +1060,16 @@ fun ReaderWorkspaceScreen(
                             }
                         }
                     } else {
-                        val canScrollPages = readerState.activeTool == EditorToolMode.NONE
+                        val canScrollPages = readerState.activeTool == EditorToolMode.NONE && zoomScale <= 1.02f
+                        val currentScrollMode by rememberUpdatedState(effectiveScrollMode)
+                        val currentActiveTool by rememberUpdatedState(readerState.activeTool)
+                        val onDoubleTapViewport: () -> Unit = {
+                            if (zoomScaleState.floatValue > 1.05f) {
+                                resetPdfZoom()
+                            } else {
+                                onToggleFullScreenReader()
+                            }
+                        }
                         val openFoxitEditAt: (Int, Float, Float, AnnotationType) -> Unit = { pIdx, x, y, targetType ->
                             // Direct inline PDF text editing: auto-picks PDF font, size, paper mask & ink without changing layout or opening a doc/popup!
                             onCreateInlineTextEditAt(pIdx, x, y, targetType) { newId ->
@@ -1090,6 +1098,107 @@ fun ReaderWorkspaceScreen(
                             }
                         }
 
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clipToBounds()
+                                .onSizeChanged { pdfViewportSize = it }
+                                .pointerInput(activeDoc.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                        var wasMultiTouch = false
+                                        var isPanningSingleFinger = false
+                                        var totalSingleDrag = Offset.Zero
+                                        val touchSlop = viewConfiguration.touchSlop
+
+                                        do {
+                                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                            val pressedChanges = event.changes.filter { it.pressed }
+
+                                            if (pressedChanges.size >= 2) {
+                                                wasMultiTouch = true
+                                                isPanningSingleFinger = false
+                                                val zoomChange = event.calculateZoom()
+                                                val panChange = event.calculatePan()
+                                                val centroid = event.calculateCentroid(useCurrent = false)
+                                                val oldScale = zoomScaleState.floatValue
+                                                val newScale = (oldScale * zoomChange).coerceIn(1f, 4f)
+
+                                                val vw = pdfViewportSize.width.toFloat().coerceAtLeast(1f)
+                                                val vh = pdfViewportSize.height.toFloat().coerceAtLeast(1f)
+                                                val centerX = vw / 2f
+                                                val centerY = vh / 2f
+
+                                                if (newScale <= 1.01f) {
+                                                    zoomScaleState.floatValue = 1f
+                                                    panOffsetXState.floatValue = 0f
+                                                    panOffsetYState.floatValue = 0f
+                                                } else {
+                                                    val ratio = newScale / oldScale
+                                                    val maxPanX = ((vw * (newScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                    val maxPanY = ((vh * (newScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                    val focusShiftX = (centroid.x - centerX) * (1f - ratio)
+                                                    val focusShiftY = (centroid.y - centerY) * (1f - ratio)
+                                                    zoomScaleState.floatValue = newScale
+                                                    panOffsetXState.floatValue = (panOffsetXState.floatValue * ratio + focusShiftX + panChange.x)
+                                                        .coerceIn(-maxPanX, maxPanX)
+                                                    panOffsetYState.floatValue = (panOffsetYState.floatValue * ratio + focusShiftY + panChange.y)
+                                                        .coerceIn(-maxPanY, maxPanY)
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            } else if (wasMultiTouch && pressedChanges.size == 1) {
+                                                event.changes.forEach { it.consume() }
+                                            } else if (
+                                                !wasMultiTouch &&
+                                                pressedChanges.size == 1 &&
+                                                zoomScaleState.floatValue > 1.02f &&
+                                                currentActiveTool == EditorToolMode.NONE
+                                            ) {
+                                                val pan = event.calculatePan()
+                                                if (!isPanningSingleFinger) {
+                                                    totalSingleDrag += pan
+                                                    if (totalSingleDrag.getDistance() > touchSlop) {
+                                                        isPanningSingleFinger = true
+                                                    }
+                                                }
+                                                if (isPanningSingleFinger && pan != Offset.Zero) {
+                                                    val scale = zoomScaleState.floatValue
+                                                    val vw = pdfViewportSize.width.toFloat().coerceAtLeast(1f)
+                                                    val vh = pdfViewportSize.height.toFloat().coerceAtLeast(1f)
+                                                    val maxPanX = ((vw * (scale - 1f)) / 2f).coerceAtLeast(0f)
+                                                    val maxPanY = ((vh * (scale - 1f)) / 2f).coerceAtLeast(0f)
+
+                                                    val prevX = panOffsetXState.floatValue
+                                                    val prevY = panOffsetYState.floatValue
+                                                    val nextX = (prevX + pan.x).coerceIn(-maxPanX, maxPanX)
+                                                    val nextY = (prevY + pan.y).coerceIn(-maxPanY, maxPanY)
+                                                    val leftoverY = (prevY + pan.y) - nextY
+
+                                                    panOffsetXState.floatValue = nextX
+                                                    panOffsetYState.floatValue = nextY
+
+                                                    if (currentScrollMode == PdfScrollMode.VERTICAL_CONTINUOUS && kotlin.math.abs(leftoverY) > 0.1f) {
+                                                        verticalListState.dispatchRawDelta(-leftoverY / scale)
+                                                    } else if (currentScrollMode == PdfScrollMode.SINGLE_PAGE && kotlin.math.abs(leftoverY) > 0.1f) {
+                                                        pageScrollState.dispatchRawDelta(-leftoverY / scale)
+                                                    }
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
+                                }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = zoomScaleState.floatValue
+                                        scaleY = zoomScaleState.floatValue
+                                        translationX = panOffsetXState.floatValue
+                                        translationY = panOffsetYState.floatValue
+                                    }
+                            ) {
                         when (effectiveScrollMode) {
                             PdfScrollMode.VERTICAL_CONTINUOUS -> {
                                 LazyColumn(
@@ -1132,8 +1241,8 @@ fun ReaderWorkspaceScreen(
                                             docId = activeDoc.id,
                                             pageIndex = pageIdx,
                                             bitmap = bmp,
-                                            zoomScale = zoomScale,
-                                            onZoomChange = { zoomScale = it },
+                                            zoomScale = 1f,
+                                            onZoomChange = {},
                                             colorFilter = pdfColorFilter,
                                             colorFilterMode = activeColorFilterMode,
                                             nightWarmth = settings.nightWarmth,
@@ -1157,7 +1266,7 @@ fun ReaderWorkspaceScreen(
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
-                                            onDoubleTapFullScreen = onToggleFullScreenReader,
+                                            onDoubleTapFullScreen = onDoubleTapViewport,
                                             onAddAnnotation = { type, x, y, w, h, stroke, txt, extra ->
                                                 onAddAnnotation(type, x, y, w, h, stroke, txt, extra, pageIdx, null)
                                             },
@@ -1228,8 +1337,8 @@ fun ReaderWorkspaceScreen(
                                             docId = activeDoc.id,
                                             pageIndex = pageIdx,
                                             bitmap = bmp,
-                                            zoomScale = zoomScale,
-                                            onZoomChange = { zoomScale = it },
+                                            zoomScale = 1f,
+                                            onZoomChange = {},
                                             colorFilter = pdfColorFilter,
                                             colorFilterMode = activeColorFilterMode,
                                             nightWarmth = settings.nightWarmth,
@@ -1253,7 +1362,7 @@ fun ReaderWorkspaceScreen(
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
-                                            onDoubleTapFullScreen = onToggleFullScreenReader,
+                                            onDoubleTapFullScreen = onDoubleTapViewport,
                                             onAddAnnotation = { type, x, y, w, h, stroke, txt, extra ->
                                                 onAddAnnotation(type, x, y, w, h, stroke, txt, extra, pageIdx, null)
                                             },
@@ -1430,8 +1539,8 @@ fun ReaderWorkspaceScreen(
                                         docId = activeDoc.id,
                                         pageIndex = pageIdx,
                                         bitmap = bmp,
-                                        zoomScale = zoomScale,
-                                        onZoomChange = { zoomScale = it },
+                                        zoomScale = 1f,
+                                        onZoomChange = {},
                                         colorFilter = pdfColorFilter,
                                         colorFilterMode = activeColorFilterMode,
                                         nightWarmth = settings.nightWarmth,
@@ -1455,7 +1564,7 @@ fun ReaderWorkspaceScreen(
                                         onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                         onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                         onTapNextPage = { jumpToPage(pageIdx + 1) },
-                                        onDoubleTapFullScreen = onToggleFullScreenReader,
+                                        onDoubleTapFullScreen = onDoubleTapViewport,
                                         onAddAnnotation = { type, x, y, w, h, stroke, txt, extra ->
                                             onAddAnnotation(type, x, y, w, h, stroke, txt, extra, pageIdx, null)
                                         },
@@ -1483,6 +1592,30 @@ fun ReaderWorkspaceScreen(
                                 }
                             }
                         }
+                            } // end graphicsLayer Box
+
+                            // Compact Zoom Reset Pill whenever zoomed in
+                            if (zoomScale > 1.05f) {
+                                Surface(
+                                    onClick = resetPdfZoom,
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color(0xCC1E1E22),
+                                    contentColor = Color.White,
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(14.dp)
+                                        .testTag("reader_zoom_reset_pill")
+                                ) {
+                                    Text(
+                                        text = "${String.format("%.1f", zoomScale)}x • Reset",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        } // end pinch-zoom outer Box
                     }
                 }
             }
@@ -1905,17 +2038,9 @@ fun ReaderWorkspaceScreen(
 
     // Solid-themed Save Changes Prompt when exiting Edit PDF / Draw / Fill & Sign / Comment with unsaved changes
     if (readerState.showSaveEditPrompt) {
-        AlertDialog(
+        FolioAlertDialog(
             onDismissRequest = onDismissSaveEditPrompt,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 0.dp,
-            title = {
-                Text(
-                    "Save changes to PDF?",
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
+            title = { Text("Save changes to PDF?") },
             text = {
                 Text(
                     "Do you want to save your edits into \"${activeDoc.title}\" before closing?",
@@ -1928,6 +2053,7 @@ fun ReaderWorkspaceScreen(
                         selectedAnnotationId = null
                         onConfirmSaveEditsAndClose()
                     },
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.testTag("save_edits_confirm_button")
                 ) {
                     Text("Save to PDF")
@@ -2008,7 +2134,6 @@ fun ReaderWorkspaceScreen(
             onOpenEditPdf = { onOpenToolSection(ReaderToolSection.EDIT_PDF) },
             onOpenExportAs = { showExportSheet = true },
             onCompressPdf = { onCompressActivePdf(activeDoc) },
-            onCombineFiles = { showCombineDialog = true },
             onSetPassword = { showSetPasswordDialog = true },
             onSetAsDefaultViewer = {
                 val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -2036,12 +2161,7 @@ fun ReaderWorkspaceScreen(
             onOpenNewWindow = onOpenNewWindow,
             onTranslateWholePdf = onToggleWholeViewTranslation,
             onToggleAutoScroll = onToggleAutoScroll,
-            onRunOcr = onRunOcr,
-            onFlattenPdf = onFlattenPdf,
             onReadAloud = onOpenAudiobookSheet,
-            onAskAi = onOpenAiSheet,
-            onCreateStudyGuide = onRunAiStudyGuide,
-            onGeneratePodcast = onRunAiPodcast,
             onSaveCopy = onSaveCopy,
             onSaveToGoogleDrive = onSaveToGoogleDrive,
             onDismiss = { showOptionsSheet = false }
@@ -2070,15 +2190,6 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    if (showCombineDialog) {
-        ReaderCombineFilesDialog(
-            activeDoc = activeDoc,
-            allDocuments = allDocuments,
-            onConfirmCombine = onCombineFiles,
-            onDismiss = { showCombineDialog = false }
-        )
-    }
-
     if (showSetPasswordDialog) {
         ReaderSetPasswordDialog(
             docTitle = activeDoc.title,
@@ -2087,19 +2198,12 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    // Adobe-Inspired More Tools Colored Icon Grid Sheet
+    // More Tools Colored Icon Grid Sheet
     if (showMoreToolsSheet) {
         ReaderMoreToolsSheet(
-            onOpenAiAssistant = onOpenAiSheet,
-            onOpenSummary = onRunAiSummary,
             onTranslateWholePdf = onToggleWholeViewTranslation,
-            onOpenStudyGuide = onRunAiStudyGuide,
-            onOpenMindMap = onRunAiMindMap,
-            onOpenQuiz = onRunAiQuiz,
-            onGeneratePodcast = onRunAiPodcast,
             onReadAloud = onOpenAudiobookSheet,
             onEditPdf = { onOpenToolSection(ReaderToolSection.EDIT_PDF) },
-            onRunOcr = onRunOcr,
             onOpenNewWindow = onOpenNewWindow,
             onOpenViewSettings = { showViewSettingsSheet = true },
             onOpenVocabulary = onOpenVocabularyTab,
@@ -2110,22 +2214,24 @@ fun ReaderWorkspaceScreen(
 
     pendingNotePlacement?.let { (pageIdx, triple) ->
         val (type, x, y) = triple
-        AlertDialog(
+        FolioAlertDialog(
             onDismissRequest = { pendingNotePlacement = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Add ${type.label}") },
             text = {
                 OutlinedTextField(
                     value = textBoxInput,
                     onValueChange = { textBoxInput = it },
-                    label = { Text("Enter comment (English / हिन्दी Unicode)") },
+                    label = { Text("Comment (English / हिन्दी)") },
                     minLines = 2,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 Button(
                     enabled = textBoxInput.isNotBlank(),
+                    shape = RoundedCornerShape(12.dp),
                     onClick = {
                         onAddAnnotation(type, x, y, 0.42f, 0.08f, "", textBoxInput.trim(), "", pageIdx, null)
                         pendingNotePlacement = null
@@ -2219,9 +2325,8 @@ fun ReaderWorkspaceScreen(
     }
 
     if (showBookmarkDialog) {
-        AlertDialog(
+        FolioAlertDialog(
             onDismissRequest = { showBookmarkDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Add Custom Bookmark") },
             text = {
                 OutlinedTextField(
@@ -2229,11 +2334,16 @@ fun ReaderWorkspaceScreen(
                     onValueChange = { bookmarkLabel = it },
                     label = { Text("Bookmark label") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(onClick = { onAddBookmark(bookmarkLabel); showBookmarkDialog = false }) { Text("Save") }
+                Button(
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = { onAddBookmark(bookmarkLabel); showBookmarkDialog = false }
+                ) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showBookmarkDialog = false }) { Text("Cancel") } }
         )
@@ -2772,28 +2882,7 @@ private fun PdfPageCanvasItem(
             .aspectRatio(aspect)
             .clip(RectangleShape)
             .graphicsLayer(
-                scaleX = zoomScale,
-                scaleY = zoomScale,
                 compositingStrategy = CompositingStrategy.Offscreen
-            )
-            .then(
-                if (activeTool == EditorToolMode.NONE) {
-                    Modifier.pointerInput(Unit) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            do {
-                                val event = awaitPointerEvent()
-                                if (event.changes.size >= 2) {
-                                    val zoom = event.calculateZoom()
-                                    if (zoom != 1f) {
-                                        onZoomChange((zoomScale * zoom).coerceIn(1f, 3f))
-                                        event.changes.forEach { it.consume() }
-                                    }
-                                }
-                            } while (event.changes.any { it.pressed })
-                        }
-                    }
-                } else Modifier
             )
     ) {
         val pageWidthDp = maxWidth
@@ -3129,10 +3218,8 @@ private fun GoToPageNumberDialog(
         }
     }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 0.dp,
         title = {
             Text(
                 text = "Go to page",
@@ -3142,17 +3229,24 @@ private fun GoToPageNumberDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "1 - $totalPages",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Page $currentPage of $totalPages  •  Range 1–$totalPages",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(6) },
-                    placeholder = { Text("Enter page number (current: $currentPage)") },
+                    placeholder = {
+                        Text(
+                            text = "Enter page number (1–$totalPages)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     singleLine = true,
+                    colors = folioDialogTextFieldColors(),
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Done
@@ -3162,7 +3256,7 @@ private fun GoToPageNumberDialog(
                             if (isValid && parsedPage != null) onConfirmPage(parsedPage)
                         }
                     ),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(focusRequester)
@@ -3174,16 +3268,15 @@ private fun GoToPageNumberDialog(
             Button(
                 enabled = isValid,
                 onClick = { parsedPage?.let(onConfirmPage) },
-                shape = CircleShape,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.testTag("go_to_page_ok_button")
             ) {
-                Text("OK")
+                Text("Go")
             }
         },
         dismissButton = {
-            OutlinedButton(
+            TextButton(
                 onClick = onDismiss,
-                shape = CircleShape,
                 modifier = Modifier.testTag("go_to_page_cancel_button")
             ) {
                 Text("Cancel")

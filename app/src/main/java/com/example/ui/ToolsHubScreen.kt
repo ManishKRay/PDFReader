@@ -105,11 +105,8 @@ import kotlin.math.hypot
 private enum class ToolCategory(val label: String) {
     ALL("All"),
     READ("Read"),
-    CREATE("Create"),
     EDIT("Edit"),
-    CONVERT("Convert"),
-    AI_TOOLS("AI tools"),
-    AI_STUDY("AI Study tools")
+    CONVERT("Convert")
 }
 
 private data class HubToolItem(
@@ -128,30 +125,14 @@ fun ToolsHubScreen(
     documents: List<DocumentEntity>,
     isBusy: Boolean,
     pendingScanBitmap: Bitmap?,
-    compareResult: PdfCompareSummary?,
-    onClearCompareResult: () -> Unit,
-    onLaunchCameraScan: () -> Unit,
-    onPickImageForPerspectiveScan: () -> Unit,
     onDismissScanPreview: () -> Unit,
     onConfirmScanPerspective: (Bitmap, List<Pair<Float, Float>>, Boolean, String) -> Unit,
     onPickImagesToPdf: () -> Unit,
-    onMergePdfs: (List<Long>, String) -> Unit,
     onOrganizeOrSplit: (DocumentEntity, List<PageOrganizerItem>, String) -> Unit,
     onCompressPdf: (DocumentEntity, Int) -> Unit,
     onConvertPdf: (DocumentEntity, String) -> Unit,
-    onApplyWatermark: (DocumentEntity, String, Int, Float, Int) -> Unit,
-    onApplyHeaderFooter: (DocumentEntity, String, String, Boolean) -> Unit,
-    onApplyBatesNumbering: (DocumentEntity, String, Int, Int, String, String) -> Unit,
-    onCompareDocuments: (DocumentEntity, DocumentEntity) -> Unit,
     onLockPassword: (DocumentEntity, String) -> Unit,
     onUnlockPassword: (DocumentEntity, String) -> Unit,
-    onCreateZipBackup: () -> Unit,
-    onLaunchAiAssistant: () -> Unit,
-    onLaunchAiSummary: () -> Unit,
-    onLaunchStudyGuide: () -> Unit,
-    onLaunchMindMap: () -> Unit,
-    onLaunchQuiz: () -> Unit,
-    onLaunchPodcast: () -> Unit,
     onOpenReaderEdit: () -> Unit,
     onOpenReflowReader: () -> Unit,
     onOpenReadAloud: () -> Unit,
@@ -161,15 +142,10 @@ fun ToolsHubScreen(
     val unlockedPdfs = remember(pdfDocs) { pdfDocs.filter { !it.isPasswordLocked } }
 
     var selectedCategory by remember { mutableStateOf(ToolCategory.ALL) }
-    var showMergeDialog by remember { mutableStateOf(false) }
     var showOrganizerDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
     var showConvertDialog by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
-    var showWatermarkDialog by remember { mutableStateOf(false) }
-    var showHeaderFooterDialog by remember { mutableStateOf(false) }
-    var showBatesDialog by remember { mutableStateOf(false) }
-    var showComparePickerDialog by remember { mutableStateOf(false) }
 
     if (pendingScanBitmap != null) {
         PerspectiveScannerEditorScreen(
@@ -183,76 +159,13 @@ fun ToolsHubScreen(
     }
 
     val allTools = remember(
-        onLaunchAiAssistant, onLaunchAiSummary, onLaunchStudyGuide, onLaunchMindMap,
-        onLaunchQuiz, onLaunchPodcast, onOpenReaderEdit, onOpenReflowReader,
-        onOpenReadAloud, onOpenVocabFlashcards, onLaunchCameraScan,
-        onPickImageForPerspectiveScan, onPickImagesToPdf, onCreateZipBackup
+        onOpenReaderEdit, onOpenReflowReader, onOpenReadAloud, onOpenVocabFlashcards, onPickImagesToPdf
     ) {
         listOf(
             HubToolItem(
-                id = "ai_assistant",
-                title = "AI Assistant",
-                subtitle = "Ask questions and get quick answers from your PDFs",
-                icon = Icons.Default.AutoAwesome,
-                accent = Color(0xFF7B8CFF),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS),
-                testTag = "tool_ai_assistant",
-                onClick = onLaunchAiAssistant
-            ),
-            HubToolItem(
-                id = "gen_summary",
-                title = "Generative summary",
-                subtitle = "Get concise bullet summaries of any document",
-                icon = Icons.Default.Summarize,
-                accent = Color(0xFF5D9BFF),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS),
-                testTag = "tool_ai_summary",
-                onClick = onLaunchAiSummary
-            ),
-            HubToolItem(
-                id = "study_guide",
-                title = "Create Study guide",
-                subtitle = "Turn your notes and PDFs into a structured study guide",
-                icon = Icons.Default.MenuBook,
-                accent = Color(0xFFE5738F),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS, ToolCategory.AI_STUDY),
-                testTag = "tool_study_guide",
-                onClick = onLaunchStudyGuide
-            ),
-            HubToolItem(
-                id = "mind_map",
-                title = "Create Mind map",
-                subtitle = "Visualize relationships between key concepts in your PDF",
-                icon = Icons.Default.AccountTree,
-                accent = Color(0xFFA3E635),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS, ToolCategory.AI_STUDY),
-                testTag = "tool_mind_map",
-                onClick = onLaunchMindMap
-            ),
-            HubToolItem(
-                id = "quiz",
-                title = "Create a Quiz",
-                subtitle = "Practice key concepts with AI-generated MCQs",
-                icon = Icons.Default.Quiz,
-                accent = Color(0xFF34D399),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS, ToolCategory.AI_STUDY),
-                testTag = "tool_ai_quiz",
-                onClick = onLaunchQuiz
-            ),
-            HubToolItem(
-                id = "podcast",
-                title = "Generate podcast",
-                subtitle = "Turn document topics into a two-host audio overview",
-                icon = Icons.Default.Podcasts,
-                accent = Color(0xFFA78BFA),
-                categories = setOf(ToolCategory.ALL, ToolCategory.AI_TOOLS, ToolCategory.AI_STUDY),
-                testTag = "tool_ai_podcast",
-                onClick = onLaunchPodcast
-            ),
-            HubToolItem(
                 id = "edit_pdf",
                 title = "Edit PDF",
-                subtitle = "Foxit-style text edit, form fill, image signatures & photos",
+                subtitle = "Text edit, form fill, signatures & photos",
                 icon = Icons.Default.Edit,
                 accent = Color(0xFFEC4899),
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
@@ -262,7 +175,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "organize_pages",
                 title = "Organize pages",
-                subtitle = "Reorder, duplicate, rotate, insert blank, split & delete",
+                subtitle = "Reorder, duplicate, rotate, split & delete",
                 icon = Icons.Default.ContentCut,
                 accent = Color(0xFF38BDF8),
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
@@ -270,59 +183,9 @@ fun ToolsHubScreen(
                 onClick = { showOrganizerDialog = true }
             ),
             HubToolItem(
-                id = "watermark_pdf",
-                title = "Watermark",
-                subtitle = "Stamp custom diagonal or centered watermarks on every page",
-                icon = Icons.Default.BrandingWatermark,
-                accent = Color(0xFFF43F5E),
-                categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
-                testTag = "tool_watermark_pdf",
-                onClick = { showWatermarkDialog = true }
-            ),
-            HubToolItem(
-                id = "header_footer",
-                title = "Header & Footer",
-                subtitle = "Add running headers, footers, and dynamic page numbers",
-                icon = Icons.Default.FormatListNumbered,
-                accent = Color(0xFF0EA5E9),
-                categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
-                testTag = "tool_header_footer",
-                onClick = { showHeaderFooterDialog = true }
-            ),
-            HubToolItem(
-                id = "bates_numbering",
-                title = "Bates Numbering",
-                subtitle = "Apply legal Bates indexing prefixes across all pages",
-                icon = Icons.Default.Tag,
-                accent = Color(0xFF8B5CF6),
-                categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
-                testTag = "tool_bates_numbering",
-                onClick = { showBatesDialog = true }
-            ),
-            HubToolItem(
-                id = "compare_pdfs",
-                title = "Compare PDFs",
-                subtitle = "Diff two PDF versions to spot additions & deletions",
-                icon = Icons.Default.Compare,
-                accent = Color(0xFF10B981),
-                categories = setOf(ToolCategory.ALL, ToolCategory.READ, ToolCategory.EDIT),
-                testTag = "tool_compare_pdfs",
-                onClick = { showComparePickerDialog = true }
-            ),
-            HubToolItem(
-                id = "combine_files",
-                title = "Combine files",
-                subtitle = "Merge multiple PDFs into a single clean document",
-                icon = Icons.AutoMirrored.Filled.CallMerge,
-                accent = Color(0xFF60A5FA),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CREATE, ToolCategory.EDIT),
-                testTag = "tool_merge_pdfs",
-                onClick = { showMergeDialog = true }
-            ),
-            HubToolItem(
                 id = "compress_pdf",
                 title = "Compress",
-                subtitle = "Reduce the file size of PDFs for easier sharing",
+                subtitle = "Reduce PDF file size for sharing",
                 icon = Icons.Default.Compress,
                 accent = Color(0xFF2DD4BF),
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT, ToolCategory.CONVERT),
@@ -332,7 +195,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "export_pdf",
                 title = "Export PDF",
-                subtitle = "Convert PDFs to Word, Excel, PPTX, and JPG",
+                subtitle = "Convert PDFs to Word, Excel, PPTX & JPG",
                 icon = Icons.Default.SwapHoriz,
                 accent = Color(0xFF14B8A6),
                 categories = setOf(ToolCategory.ALL, ToolCategory.CONVERT),
@@ -342,7 +205,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "set_password",
                 title = "Set password",
-                subtitle = "",
+                subtitle = "Lock or unlock with AES-256",
                 icon = Icons.Default.Lock,
                 accent = Color(0xFF818CF8),
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
@@ -352,17 +215,17 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "images_to_pdf",
                 title = "Images to PDF",
-                subtitle = "",
+                subtitle = "Convert photos into a PDF",
                 icon = Icons.Default.Image,
                 accent = Color(0xFFFB923C),
-                categories = setOf(ToolCategory.ALL, ToolCategory.CREATE, ToolCategory.CONVERT),
+                categories = setOf(ToolCategory.ALL, ToolCategory.CONVERT),
                 testTag = "tool_images_to_pdf",
                 onClick = onPickImagesToPdf
             ),
             HubToolItem(
                 id = "read_aloud",
                 title = "Read aloud",
-                subtitle = "",
+                subtitle = "Listen to PDFs with audiobook playback",
                 icon = Icons.Default.Headphones,
                 accent = Color(0xFF38BDF8),
                 categories = setOf(ToolCategory.ALL, ToolCategory.READ),
@@ -372,7 +235,7 @@ fun ToolsHubScreen(
             HubToolItem(
                 id = "reading_mode",
                 title = "Reading Mode",
-                subtitle = "",
+                subtitle = "Reflow text for comfortable reading",
                 icon = Icons.AutoMirrored.Filled.ChromeReaderMode,
                 accent = Color(0xFFE6C78E),
                 categories = setOf(ToolCategory.ALL, ToolCategory.READ),
@@ -381,11 +244,11 @@ fun ToolsHubScreen(
             ),
             HubToolItem(
                 id = "vocab_flashcards",
-                title = "Vocabulary cards",
-                subtitle = "",
+                title = "Vocabulary",
+                subtitle = "Review saved words & flashcards",
                 icon = Icons.Default.Translate,
                 accent = Color(0xFF22C55E),
-                categories = setOf(ToolCategory.ALL, ToolCategory.READ, ToolCategory.AI_STUDY),
+                categories = setOf(ToolCategory.ALL, ToolCategory.READ),
                 testTag = "tool_vocab_cards",
                 onClick = onOpenVocabFlashcards
             )
@@ -482,14 +345,6 @@ fun ToolsHubScreen(
         }
     }
 
-    if (showMergeDialog) {
-        MergePdfsDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showMergeDialog = false },
-            onMerge = { ids, title -> showMergeDialog = false; onMergePdfs(ids, title) }
-        )
-    }
-
     if (showOrganizerDialog) {
         PageOrganizerDialog(
             pdfs = unlockedPdfs,
@@ -520,57 +375,6 @@ fun ToolsHubScreen(
             onDismiss = { showLockDialog = false },
             onLock = { doc, pw -> showLockDialog = false; onLockPassword(doc, pw) },
             onUnlock = { doc, pw -> showLockDialog = false; onUnlockPassword(doc, pw) }
-        )
-    }
-
-    if (showWatermarkDialog) {
-        WatermarkPdfDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showWatermarkDialog = false },
-            onApply = { doc, text, opacity, angle, color ->
-                showWatermarkDialog = false
-                onApplyWatermark(doc, text, opacity, angle, color)
-            }
-        )
-    }
-
-    if (showHeaderFooterDialog) {
-        HeaderFooterPdfDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showHeaderFooterDialog = false },
-            onApply = { doc, header, footer, pageNums ->
-                showHeaderFooterDialog = false
-                onApplyHeaderFooter(doc, header, footer, pageNums)
-            }
-        )
-    }
-
-    if (showBatesDialog) {
-        BatesNumberingDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showBatesDialog = false },
-            onApply = { doc, prefix, start, digits, suffix, pos ->
-                showBatesDialog = false
-                onApplyBatesNumbering(doc, prefix, start, digits, suffix, pos)
-            }
-        )
-    }
-
-    if (showComparePickerDialog) {
-        ComparePdfsPickerDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showComparePickerDialog = false },
-            onCompare = { a, b ->
-                showComparePickerDialog = false
-                onCompareDocuments(a, b)
-            }
-        )
-    }
-
-    if (compareResult != null) {
-        CompareResultDialog(
-            summary = compareResult,
-            onDismiss = onClearCompareResult
         )
     }
 }
@@ -732,12 +536,20 @@ private fun MergePdfsDialog(
 ) {
     val selectedIds = remember { mutableStateListOf<Long>() }
     var outputTitle by remember { mutableStateOf("Merged_Folio") }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Combine PDFs") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = outputTitle, onValueChange = { outputTitle = it }, label = { Text("Output Title") }, singleLine = true)
+                OutlinedTextField(
+                    value = outputTitle,
+                    onValueChange = { outputTitle = it },
+                    label = { Text("Output Title") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 LazyColumn(modifier = Modifier.height(200.dp)) {
                     items(pdfs, key = { it.id }) { doc ->
                         val checked = doc.id in selectedIds
@@ -773,12 +585,12 @@ private fun PageOrganizerDialog(
     }
     var outName by remember(chosenDoc) { mutableStateOf("${chosenDoc?.title ?: "Doc"}_Organized") }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Organize & Split Pages") },
         text = {
             if (chosenDoc == null) {
-                Text("No unlocked PDF documents available.")
+                Text("No unlocked PDF documents available.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -786,7 +598,15 @@ private fun PageOrganizerDialog(
                             OutlinedButton(onClick = { chosenDoc = d }) { Text(d.title.take(10)) }
                         }
                     }
-                    OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text("New PDF Name") }, singleLine = true)
+                    OutlinedTextField(
+                        value = outName,
+                        onValueChange = { outName = it },
+                        label = { Text("New PDF Name") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = folioDialogTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -862,7 +682,7 @@ private fun CompressPdfDialog(
 ) {
     var chosen by remember { mutableStateOf(pdfs.firstOrNull()) }
     var quality by remember { mutableFloatStateOf(55f) }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Compress PDF") },
         text = {
@@ -890,7 +710,7 @@ private fun ConvertPdfDialog(
     onConvert: (DocumentEntity, String) -> Unit
 ) {
     var chosen by remember { mutableStateOf(pdfs.firstOrNull()) }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Export PDF") },
         text = {
@@ -927,7 +747,7 @@ private fun AesLockDialog(
 ) {
     var chosen by remember { mutableStateOf(pdfs.firstOrNull()) }
     var pw by remember { mutableStateOf("") }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Set Password (AES-256)") },
         text = {
@@ -944,6 +764,8 @@ private fun AesLockDialog(
                     label = { Text("Password") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -975,9 +797,9 @@ private fun WatermarkPdfDialog(
     var diagonal by remember { mutableStateOf(true) }
     var colorArgb by remember { mutableStateOf(0xFFB84A39.toInt()) }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Foxit Watermark") },
+        title = { Text("Watermark PDF") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 pdfs.take(4).forEach { d ->
@@ -990,6 +812,8 @@ private fun WatermarkPdfDialog(
                     onValueChange = { text = it },
                     label = { Text("Watermark Text") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1031,7 +855,7 @@ private fun HeaderFooterPdfDialog(
     var footer by remember { mutableStateOf("Confidential Document") }
     var pageNums by remember { mutableStateOf(true) }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Header, Footer & Page Numbers") },
         text = {
@@ -1046,6 +870,8 @@ private fun HeaderFooterPdfDialog(
                     onValueChange = { header = it },
                     label = { Text("Header Text (Top Center)") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -1053,6 +879,8 @@ private fun HeaderFooterPdfDialog(
                     onValueChange = { footer = it },
                     label = { Text("Footer Text (Bottom Left)") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -1083,9 +911,9 @@ private fun BatesNumberingDialog(
     var suffix by remember { mutableStateOf("") }
     var position by remember { mutableStateOf("BOTTOM_RIGHT") }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Foxit Bates Numbering") },
+        title = { Text("Bates Numbering") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 pdfs.take(4).forEach { d ->
@@ -1099,6 +927,8 @@ private fun BatesNumberingDialog(
                         onValueChange = { prefix = it },
                         label = { Text("Prefix") },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = folioDialogTextFieldColors(),
                         modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
@@ -1106,6 +936,8 @@ private fun BatesNumberingDialog(
                         onValueChange = { startNumText = it.filter(Char::isDigit) },
                         label = { Text("Start #") },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = folioDialogTextFieldColors(),
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1114,6 +946,8 @@ private fun BatesNumberingDialog(
                     onValueChange = { suffix = it },
                     label = { Text("Optional Suffix") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1142,12 +976,12 @@ private fun ComparePdfsPickerDialog(
     var docA by remember { mutableStateOf(pdfs.getOrNull(0)) }
     var docB by remember { mutableStateOf(pdfs.getOrNull(1) ?: pdfs.getOrNull(0)) }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Compare Two PDFs") },
         text = {
             if (pdfs.size < 2) {
-                Text("Import or create at least 2 unlocked PDFs to compare them.")
+                Text("Import or create at least 2 unlocked PDFs to compare them.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Original PDF (A):", style = MaterialTheme.typography.labelMedium)
@@ -1168,6 +1002,7 @@ private fun ComparePdfsPickerDialog(
         confirmButton = {
             Button(
                 enabled = docA != null && docB != null && docA?.id != docB?.id,
+                shape = RoundedCornerShape(12.dp),
                 onClick = { onCompare(docA!!, docB!!) }
             ) { Text("Compare") }
         },
@@ -1180,7 +1015,7 @@ private fun CompareResultDialog(
     summary: PdfCompareSummary,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Document Compare Report") },
         text = {
@@ -1199,21 +1034,21 @@ private fun CompareResultDialog(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                 }
                 if (summary.addedLines.isNotEmpty()) {
-                    item { Text("Added in B (+):", style = MaterialTheme.typography.labelMedium, color = Color(0xFF15803D)) }
+                    item { Text("Added in B (+):", style = MaterialTheme.typography.labelMedium, color = Color(0xFF22C55E)) }
                     items(summary.addedLines) { line ->
-                        Surface(color = Color(0x2222C55E), shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            Text("+ $line", style = MaterialTheme.typography.bodySmall, color = Color(0xFF14532D), modifier = Modifier.padding(6.dp))
+                        Surface(color = Color(0x2622C55E), shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text("+ $line", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(6.dp))
                         }
                     }
                 }
                 if (summary.removedLines.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(4.dp))
-                        Text("Removed from A (−):", style = MaterialTheme.typography.labelMedium, color = Color(0xFFB91C1C))
+                        Text("Removed from A (−):", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                     }
                     items(summary.removedLines) { line ->
-                        Surface(color = Color(0x22EF4444), shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            Text("− $line", style = MaterialTheme.typography.bodySmall, color = Color(0xFF7F1D1D), modifier = Modifier.padding(6.dp))
+                        Surface(color = Color(0x26EF4444), shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text("− $line", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(6.dp))
                         }
                     }
                 }

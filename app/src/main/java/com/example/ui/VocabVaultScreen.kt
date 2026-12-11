@@ -651,25 +651,48 @@ private fun AddCustomVocabDialog(
     var meaning by remember { mutableStateOf("") }
     val types = listOf("Noun", "Verb", "Adjective", "Adverb")
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add Word to Vocabulary") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = word, onValueChange = { word = it }, label = { Text("Word") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Text("Word Type", style = MaterialTheme.typography.labelMedium)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = word,
+                    onValueChange = { word = it },
+                    label = { Text("Word") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Word Type", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(types) { t ->
                         FilterChip(selected = wordType == t, onClick = { wordType = t }, label = { Text(t) })
                     }
                 }
-                OutlinedTextField(value = translation, onValueChange = { translation = it }, label = { Text("${language.displayName} Meaning(s)") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = meaning, onValueChange = { meaning = it }, label = { Text("English Meaning(s)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = translation,
+                    onValueChange = { translation = it },
+                    label = { Text("${language.displayName} Meaning(s)") },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = meaning,
+                    onValueChange = { meaning = it },
+                    label = { Text("English Meaning(s)") },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
             Button(
                 enabled = word.isNotBlank() && (translation.isNotBlank() || meaning.isNotBlank()),
+                shape = RoundedCornerShape(12.dp),
                 onClick = {
                     onSave(
                         word.trim(),

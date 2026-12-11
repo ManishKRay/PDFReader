@@ -1171,11 +1171,8 @@ fun FoxitTextEditDialog(
     val isSelectedFontLocal = selectedSpec.isBuiltIn || selectedSpec.id in downloadedFontIds
     val isDownloading = downloadingFontId == selectedSpec.id
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurface,
         title = { Text(title) },
         text = {
             Column(
@@ -1188,6 +1185,8 @@ fun FoxitTextEditDialog(
                     label = { Text(if (isFormMode) "Form Entry (Matches PDF Font)" else "PDF Text (English / हिन्दी)") },
                     minLines = 2,
                     maxLines = 5,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -1330,11 +1329,8 @@ fun SignaturePadDialog(
     val strokes = remember { mutableStateListOf<Offset>() }
     var sigColor by remember { mutableLongStateOf(0xFF1B2A4AL) }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurface,
         title = { Text("Fill & Sign") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1429,14 +1425,11 @@ fun SmartRedactDialog(
     onRunSmartRedact: (String) -> Unit
 ) {
     var keyword by remember { mutableStateOf("") }
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurface,
         title = { Text("Smart Redact") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "Automatically detects and blacks out sensitive emails, phone numbers, ID / Aadhaar / SSN numbers, plus any custom word on this page.",
                     style = MaterialTheme.typography.bodySmall,
@@ -1447,12 +1440,17 @@ fun SmartRedactDialog(
                     onValueChange = { keyword = it },
                     label = { Text("Optional keyword or name to redact") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            Button(onClick = { onRunSmartRedact(keyword) }) {
+            Button(
+                shape = RoundedCornerShape(12.dp),
+                onClick = { onRunSmartRedact(keyword) }
+            ) {
                 Text("Auto-Redact Page")
             }
         },
@@ -1466,11 +1464,8 @@ fun QuickStampPickerDialog(
     onPickStamp: (String) -> Unit
 ) {
     val stamps = listOf("APPROVED", "CONFIDENTIAL", "REVIEWED", "DRAFT", "FINAL", "PAID", "VERIFIED", "SIGNED")
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurface,
         title = { Text("Stamps") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1479,6 +1474,7 @@ fun QuickStampPickerDialog(
                         pair.forEach { stamp ->
                             OutlinedButton(
                                 onClick = { onPickStamp(stamp) },
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(stamp, fontWeight = FontWeight.Bold)

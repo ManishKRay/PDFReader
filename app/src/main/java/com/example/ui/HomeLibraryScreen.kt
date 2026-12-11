@@ -567,9 +567,8 @@ fun HomeLibraryScreen(
     }
 
     passwordTargetDoc?.let { doc ->
-        AlertDialog(
+        FolioAlertDialog(
             onDismissRequest = { passwordTargetDoc = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text(if (doc.isPasswordLocked) "Unlock PDF" else "Lock PDF") },
             text = {
                 OutlinedTextField(
@@ -578,15 +577,20 @@ fun HomeLibraryScreen(
                     label = { Text("Password") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(onClick = {
-                    val pw = passwordInput
-                    passwordTargetDoc = null
-                    if (doc.isPasswordLocked) onUnlockPassword(doc, pw) else onLockPassword(doc, pw)
-                }) {
+                Button(
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = {
+                        val pw = passwordInput
+                        passwordTargetDoc = null
+                        if (doc.isPasswordLocked) onUnlockPassword(doc, pw) else onLockPassword(doc, pw)
+                    }
+                ) {
                     Text(if (doc.isPasswordLocked) "Unlock" else "Encrypt")
                 }
             },
@@ -597,13 +601,18 @@ fun HomeLibraryScreen(
     }
 
     folderToRemove?.let { targetFolder ->
-        AlertDialog(
+        FolioAlertDialog(
             onDismissRequest = { folderToRemove = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Remove folder?") },
-            text = { Text("Remove \"$targetFolder\" from FolioPDF?") },
+            text = {
+                Text(
+                    "Remove \"$targetFolder\" from FolioPDF?",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
             confirmButton = {
                 Button(
+                    shape = RoundedCornerShape(12.dp),
                     onClick = {
                         folderToRemove = null
                         onRemoveFolder(targetFolder)
@@ -1431,9 +1440,8 @@ fun CreateBlankPdfDialog(
     var template by remember { mutableStateOf(BlankPageTemplate.LINED) }
     var notes by remember { mutableStateOf("") }
 
-    AlertDialog(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         title = { Text("Create Blank PDF") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1442,6 +1450,8 @@ fun CreateBlankPdfDialog(
                     onValueChange = { title = it },
                     label = { Text("Document Title") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -1449,9 +1459,11 @@ fun CreateBlankPdfDialog(
                     onValueChange = { pageCountStr = it.filter { c -> c.isDigit() } },
                     label = { Text("Pages (1–50)") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("Template", style = MaterialTheme.typography.labelMedium)
+                Text("Template", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(BlankPageTemplate.entries) { t ->
                         FilterChip(
@@ -1467,14 +1479,19 @@ fun CreateBlankPdfDialog(
                     label = { Text("Opening Text (optional)") },
                     minLines = 2,
                     maxLines = 4,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = folioDialogTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            Button(onClick = {
-                onCreate(title.ifBlank { "Untitled PDF" }, (pageCountStr.toIntOrNull() ?: 3).coerceIn(1, 50), template, notes)
-            }) {
+            Button(
+                shape = RoundedCornerShape(12.dp),
+                onClick = {
+                    onCreate(title.ifBlank { "Untitled PDF" }, (pageCountStr.toIntOrNull() ?: 3).coerceIn(1, 50), template, notes)
+                }
+            ) {
                 Text("Create")
             }
         },
