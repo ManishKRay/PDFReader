@@ -1,0 +1,6 @@
+{
+  "name": "FolioPDF",
+  "description": "Offline-first PDF reader, AI document assistant, editor, vocabulary vault, audiobook reader, and PDF toolkit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

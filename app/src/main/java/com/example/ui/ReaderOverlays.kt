@@ -1,0 +1,771 @@
+package com.example.ui
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Abc
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material.icons.filled.ViewStream
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.DocFormat
+import com.example.data.DocumentEntity
+import com.example.data.PdfColorFilterMode
+import com.example.data.SupportedLanguage
+import com.example.ui.theme.LiterataFontFamily
+import com.example.viewmodel.ReaderUiState
+import com.example.viewmodel.WordLookupState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+
+/**
+ * Builds a true pitch-black AMOLED (#000000) Kindle-style night filter for PDF pages.
+ * Pure white paper maps to #000000 (AMOLED pixels OFF), while black ink maps to soft
+ * warm low-blue-light cream tunable by [warmth] (0f = crisp silver-white, 1f = warm amber).
+ */
+internal fun createKindleAmoledColorFilter(warmth: Float): ColorFilter {
+    val w = warmth.coerceIn(0f, 1f)
+    val rMax = 228f - 4f * w
+    val gMax = 224f - 24f * w
+    val bMax = 216f - 58f * w
+    return ColorFilter.colorMatrix(
+        ColorMatrix(
+            floatArrayOf(
+                -rMax / 255f, 0f, 0f, 0f, rMax,
+                0f, -gMax / 255f, 0f, 0f, gMax,
+                0f, 0f, -bMax / 255f, 0f, bMax,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+}
+
+/**
+ * Builds a warm archival Sepia paper color filter for PDF pages (eye-comfort warm parchment
+ * Kindle Warm Paper Filter: shifts pure white (#FFFFFF) -> warm cream (#F4ECD8)
+ * and pure black (#000000) -> soft charcoal (#2C2C2C) at default warmth (0.5f),
+ * with tunable warmth adjustment across 0f..1f.
+ */
+internal fun createWarmSepiaColorFilter(warmth: Float): ColorFilter {
+    val delta = warmth.coerceIn(0f, 1f) - 0.5f
+    // #2C2C2C = (44, 44, 44) soft charcoal ink
+    val rMin = 44f
+    val gMin = 44f
+    val bMin = 44f
+    // #F4ECD8 = (244, 236, 216) warm Kindle paper at warmth = 0.5f
+    val rMax = (244f - 6f * delta).coerceIn(236f, 250f)
+    val gMax = (236f - 14f * delta).coerceIn(220f, 244f)
+    val bMax = (216f - 30f * delta).coerceIn(184f, 232f)
+    return ColorFilter.colorMatrix(
+        ColorMatrix(
+            floatArrayOf(
+                (rMax - rMin) / 255f, 0f, 0f, 0f, rMin,
+                0f, (gMax - gMin) / 255f, 0f, 0f, gMin,
+                0f, 0f, (bMax - bMin) / 255f, 0f, bMin,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+}
+
+internal fun resolvePdfColorFilter(mode: PdfColorFilterMode, warmth: Float): ColorFilter? = when (mode) {
+    PdfColorFilterMode.NONE -> null
+    PdfColorFilterMode.SEPIA -> createWarmSepiaColorFilter(warmth)
+    PdfColorFilterMode.AMOLED_NIGHT -> createKindleAmoledColorFilter(warmth)
+}
+
+internal fun sepiaPaperColor(warmth: Float): Color {
+    val delta = warmth.coerceIn(0f, 1f) - 0.5f
+    return Color(
+        red = ((244f - 6f * delta) / 255f).coerceIn(0f, 1f),
+        green = ((236f - 14f * delta) / 255f).coerceIn(0f, 1f),
+        blue = ((216f - 30f * delta) / 255f).coerceIn(0f, 1f),
+        alpha = 1f
+    )
+}
+
+internal fun sepiaInkColor(): Color = Color(0xFF2C2C2C)
+
+internal fun kindleAmoledTextColor(warmth: Float): Color {
+    val w = warmth.coerceIn(0f, 1f)
+    val r = ((228f - 4f * w) / 255f).coerceIn(0f, 1f)
+    val g = ((224f - 24f * w) / 255f).coerceIn(0f, 1f)
+    val b = ((216f - 58f * w) / 255f).coerceIn(0f, 1f)
+    return Color(r, g, b, 1f)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun WholeViewTranslatedReader(
+    activeDoc: DocumentEntity,
+    readerState: ReaderUiState,
+    fontSizeSp: Int,
+    colorFilterMode: PdfColorFilterMode,
+    nightWarmth: Float,
+    onSelectLanguage: (SupportedLanguage) -> Unit,
+    onTranslateAllPages: () -> Unit,
+    onCloseTranslatedView: () -> Unit,
+    onVisiblePageChanged: (Int) -> Unit,
+    onWordTap: (String) -> Unit
+) {
+    val activeLang = readerState.wholeViewTranslationLanguage ?: SupportedLanguage.HINDI
+    var showLangMenu by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = activeDoc.currentPage.coerceAtLeast(0))
+
+    LaunchedEffect(activeDoc.id, activeDoc.currentPage) {
+        if (listState.firstVisibleItemIndex != activeDoc.currentPage && activeDoc.currentPage in 0 until activeDoc.pageCount) {
+            listState.animateScrollToItem(activeDoc.currentPage)
+        }
+    }
+
+    LaunchedEffect(listState, activeDoc.id) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { idx ->
+                onVisiblePageChanged(idx)
+            }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Whole-View Translation Control Banner
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box {
+                    AssistChip(
+                        onClick = { showLangMenu = true },
+                        label = { Text("${activeLang.displayName} (${activeLang.nativeLabel})", maxLines = 1) },
+                        leadingIcon = { Icon(Icons.Default.Translate, null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("whole_view_translate_lang_chip")
+                    )
+                    DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
+                        SupportedLanguage.entries.forEach { lang ->
+                            DropdownMenuItem(
+                                text = { Text("${lang.displayName} (${lang.nativeLabel})") },
+                                trailingIcon = {
+                                    if (lang == activeLang) Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp))
+                                },
+                                onClick = {
+                                    showLangMenu = false
+                                    onSelectLanguage(lang)
+                                }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (activeDoc.pageCount > 1 && !readerState.isTranslatingAllPages) {
+                    TextButton(
+                        onClick = onTranslateAllPages,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("translate_all_pages_button")
+                    ) {
+                        Text("All Pages", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onCloseTranslatedView,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("back_to_original_pdf_button")
+                ) {
+                    Text("Original", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+
+        if (readerState.isTranslatingWholeView || readerState.isTranslatingAllPages) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    readerState.translationProgressLabel.ifBlank { "Translating PDF to ${activeLang.displayName}…" },
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+
+        val isAmoled = colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT
+        val isSepia = colorFilterMode == PdfColorFilterMode.SEPIA
+        val listBg = when {
+            isAmoled -> Color.Black
+            isSepia -> sepiaPaperColor(nightWarmth)
+            else -> MaterialTheme.colorScheme.background
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(listBg),
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(activeDoc.pageCount.coerceAtLeast(1), key = { it }) { pageIdx ->
+                val translatedText = readerState.translatedPages[pageIdx]
+                val cardBg = when {
+                    isAmoled -> Color.Black
+                    isSepia -> sepiaPaperColor(nightWarmth)
+                    else -> MaterialTheme.colorScheme.surface
+                }
+                val bodyColor = when {
+                    isAmoled -> kindleAmoledTextColor(nightWarmth)
+                    isSepia -> sepiaInkColor()
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                val borderTint = when {
+                    isAmoled -> Color(0xFF1F1D1A)
+                    isSepia -> Color(0xFFD5C3A1)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg),
+                    border = BorderStroke(1.dp, borderTint)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "PAGE ${pageIdx + 1} • ${activeLang.displayName.uppercase()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isAmoled || isSepia) bodyColor.copy(alpha = 0.65f) else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        HorizontalDivider(color = borderTint)
+                        if (translatedText.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(vertical = 18.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text(
+                                    "Translating page ${pageIdx + 1} into ${activeLang.displayName}…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = bodyColor.copy(alpha = 0.75f)
+                                )
+                            }
+                        } else {
+                            val paragraphs = remember(translatedText) { translatedText.split("\n\n") }
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                paragraphs.forEach { para ->
+                                    if (activeLang == SupportedLanguage.ENGLISH) {
+                                        val words = remember(para) { para.split(Regex("\\s+")).filter { it.isNotBlank() } }
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            words.forEach { token ->
+                                                Text(
+                                                    text = token,
+                                                    fontFamily = LiterataFontFamily,
+                                                    fontSize = fontSizeSp.sp,
+                                                    lineHeight = (fontSizeSp * 1.55f).sp,
+                                                    color = bodyColor,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .clickable { onWordTap(token) }
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = para,
+                                            fontSize = fontSizeSp.sp,
+                                            lineHeight = (fontSizeSp * 1.6f).sp,
+                                            color = bodyColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SplitSecondaryPdfPane(
+    secondaryDoc: DocumentEntity,
+    splitBitmaps: Map<Int, Bitmap>,
+    fallbackBitmap: Bitmap?,
+    currentPage: Int,
+    isSplitHorizontal: Boolean,
+    pdfColorFilter: ColorFilter?,
+    isAmoledNight: Boolean,
+    onRequestSplitPageBitmap: (Int) -> Unit,
+    onSplitPageVisible: (Int) -> Unit,
+    onSplitNavigatePage: (Int) -> Unit,
+    onSwitchSecondDoc: () -> Unit,
+    onToggleOrientation: () -> Unit,
+    onCloseSplit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val splitListState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(secondaryDoc.id) {
+        splitListState.scrollToItem(currentPage.coerceIn(0, (secondaryDoc.pageCount - 1).coerceAtLeast(0)))
+    }
+
+    LaunchedEffect(splitListState, secondaryDoc.id) {
+        snapshotFlow { splitListState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { idx ->
+                onSplitPageVisible(idx)
+            }
+    }
+
+    Surface(
+        color = if (isAmoledNight) Color.Black else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Secondary PDF Toolbar
+            Surface(
+                color = if (isAmoledNight) Color(0xFF0E0E0E) else MaterialTheme.colorScheme.surface,
+                tonalElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        Icons.Default.PictureAsPdf,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            secondaryDoc.title,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "Page ${currentPage + 1} / ${secondaryDoc.pageCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onSwitchSecondDoc,
+                        modifier = Modifier.size(32.dp).testTag("split_switch_doc_button")
+                    ) {
+                        Icon(Icons.Default.SwapHoriz, contentDescription = "Switch second PDF", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(
+                        onClick = onToggleOrientation,
+                        modifier = Modifier.size(32.dp).testTag("split_toggle_orientation_button")
+                    ) {
+                        Icon(
+                            if (isSplitHorizontal) Icons.Default.ViewStream else Icons.Default.ViewColumn,
+                            contentDescription = if (isSplitHorizontal) "Switch to Top/Bottom split" else "Switch to Side-by-Side split",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            val prev = (currentPage - 1).coerceAtLeast(0)
+                            onSplitNavigatePage(-1)
+                            coroutineScope.launch { splitListState.animateScrollToItem(prev) }
+                        },
+                        enabled = currentPage > 0,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Prev split page", modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(
+                        onClick = {
+                            val next = (currentPage + 1).coerceAtMost((secondaryDoc.pageCount - 1).coerceAtLeast(0))
+                            onSplitNavigatePage(1)
+                            coroutineScope.launch { splitListState.animateScrollToItem(next) }
+                        },
+                        enabled = currentPage + 1 < secondaryDoc.pageCount,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next split page", modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(
+                        onClick = onCloseSplit,
+                        modifier = Modifier.size(30.dp).testTag("split_close_button")
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Close split", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            if (secondaryDoc.format == DocFormat.PDF.name) {
+                LazyColumn(
+                    state = splitListState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(secondaryDoc.pageCount.coerceAtLeast(1), key = { "${secondaryDoc.id}_$it" }) { idx ->
+                        LaunchedEffect(secondaryDoc.id, idx) {
+                            onRequestSplitPageBitmap(idx)
+                        }
+                        val bmp = splitBitmaps[idx] ?: if (idx == currentPage) fallbackBitmap else null
+                        if (bmp != null) {
+                            val aspect = (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)).coerceIn(0.45f, 1.8f)
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Second PDF page ${idx + 1}",
+                                contentScale = ContentScale.FillWidth,
+                                colorFilter = pdfColorFilter,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(aspect)
+                                    .clip(RoundedCornerShape(8.dp))
+                            )
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isAmoledNight) Color(0xFF0A0A0A) else MaterialTheme.colorScheme.surface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(260.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    secondaryDoc.extractedTextCache.ifBlank { "No text cached for this document." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isAmoledNight) Color(0xFFE2D6C0) else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DualPdfPickerDialog(
+    documents: List<DocumentEntity>,
+    activeDocId: Long,
+    currentSecondDocId: Long?,
+    isSplitHorizontal: Boolean,
+    onToggleOrientation: () -> Unit,
+    onSelectSecondDoc: (Long) -> Unit,
+    onImportNewDoc: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val unlockedDocs = remember(documents) { documents.filter { !it.isPasswordLocked } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Open Two PDFs in One Window") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Choose the second document to view alongside your current PDF:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AssistChip(
+                        onClick = { if (isSplitHorizontal) onToggleOrientation() },
+                        label = { Text("Top / Bottom") },
+                        leadingIcon = { Icon(Icons.Default.SwapVert, null, modifier = Modifier.size(16.dp)) },
+                        border = if (!isSplitHorizontal) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
+                    )
+                    AssistChip(
+                        onClick = { if (!isSplitHorizontal) onToggleOrientation() },
+                        label = { Text("Side-by-Side") },
+                        leadingIcon = { Icon(Icons.Default.ViewColumn, null, modifier = Modifier.size(16.dp)) },
+                        border = if (isSplitHorizontal) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.height(230.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(unlockedDocs, key = { it.id }) { doc ->
+                        val isCurrentSecond = doc.id == currentSecondDocId
+                        Surface(
+                            onClick = {
+                                onSelectSecondDoc(doc.id)
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isCurrentSecond) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCurrentSecond) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.PictureAsPdf,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        doc.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        buildString {
+                                            append("${doc.format} • ${doc.pageCount} pages")
+                                            if (doc.id == activeDocId) append(" • (Open duplicate view)")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onImportNewDoc()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.FolderOpen, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import Another PDF from Device")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+internal fun DictionaryPopupCard(
+    lookup: WordLookupState,
+    languageLabel: String,
+    onSpeak: () -> Unit,
+    onSaveWord: () -> Unit,
+    onOpenVocabulary: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("dictionary_popup_card"),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(lookup.word, style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = lookup.partOfSpeech,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onSpeak, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce word", tint = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Dismiss dictionary")
+                }
+            }
+            Text(
+                "$languageLabel: ${lookup.translatedMeaning}",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+            Text(
+                "English: ${lookup.englishMeaning}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (lookup.isAiEnriching) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(
+                        "Looking up…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else if (!lookup.isSavedInVocabulary) {
+                    FilledTonalButton(
+                        onClick = onSaveWord,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("save_word_to_vocabulary_button")
+                    ) {
+                        Icon(Icons.Default.BookmarkAdd, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save")
+                    }
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Default.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            "Saved",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = onOpenVocabulary,
+                    modifier = Modifier.testTag("open_vocabulary_from_popup_button")
+                ) {
+                    Icon(Icons.Default.Abc, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Vocabulary")
+                }
+            }
+        }
+    }
+}
