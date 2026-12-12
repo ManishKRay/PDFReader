@@ -920,15 +920,13 @@ internal fun DictionaryPopupCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
             if (lookup.isLoading) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(vertical = 8.dp)
+                    modifier = Modifier.padding(vertical = 6.dp)
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Text(
                         text = "Looking up meaning…",
                         style = MaterialTheme.typography.bodyMedium,
@@ -937,49 +935,18 @@ internal fun DictionaryPopupCard(
                 }
             } else {
                 if (lookup.translatedMeaning.isNotBlank() && lookup.translatedMeaning != "—") {
-                    Surface(
-                        shape = FolioDialogInputShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = languageLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = lookup.translatedMeaning,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
+                    Text(
+                        text = "$languageLabel: ${lookup.translatedMeaning}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
                 if (lookup.englishMeaning.isNotBlank()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "English",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = lookup.englishMeaning,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-                if (lookup.exampleSentence.isNotBlank()) {
                     Text(
-                        text = "“${lookup.exampleSentence}”",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "English: ${lookup.englishMeaning}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -991,16 +958,18 @@ internal fun DictionaryPopupCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
+                IconButton(
                     onClick = onReadAloudFromWord,
-                    shape = CircleShape,
-                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.outline),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("dictionary_read_aloud_from_word_button")
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("dictionary_read_aloud_from_word_button")
                 ) {
-                    Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Read aloud", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Icon(
+                        Icons.Default.Headphones,
+                        contentDescription = "Read aloud",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
                 Spacer(Modifier.weight(1f))
                 if (lookup.isLoading) {

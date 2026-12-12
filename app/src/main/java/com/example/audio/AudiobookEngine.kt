@@ -9,17 +9,24 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
@@ -86,6 +93,7 @@ class AudiobookController(private val context: Context) {
     private var currentPageLineBlocks: List<TranslatedTextBlock> = emptyList()
     private var triedDefaultEngineFallback = false
     private var retriedLocalForUtteranceId: String? = null
+    private var currentCoverArtwork: Bitmap? = null
 
     private val _state = MutableStateFlow(AudiobookState())
     val state: StateFlow<AudiobookState> = _state.asStateFlow()
@@ -242,10 +250,12 @@ class AudiobookController(private val context: Context) {
         docId: Long? = null,
         pageIndex: Int? = null,
         pageLineBlocks: List<TranslatedTextBlock> = emptyList(),
+        coverBitmap: Bitmap? = null,
         onPageFinished: () -> Unit
     ) {
         onPageFinishedCallback = onPageFinished
         currentPageLineBlocks = pageLineBlocks
+        currentCoverArtwork = prepareNotificationArtwork(coverBitmap)
         val sentences = cleanPdfTextForAudio(rawText, smartClean)
         if (sentences.isEmpty()) return
         val firstHighlights = computeHighlightsForSentence(sentences.first(), 0, sentences.size)
@@ -263,7 +273,7 @@ class AudiobookController(private val context: Context) {
                 previewingVoiceModuleId = null
             )
         }
-        updateForegroundMediaService(title, sentences.first(), isPlaying = true)
+        pushMediaNotificationUpdate()
         speakCurrentSentence()
     }
 
@@ -281,6 +291,7 @@ class AudiobookController(private val context: Context) {
         if (words.isEmpty()) return
         onPageFinishedCallback = null
         currentPageLineBlocks = emptyList()
+        currentCoverArtwork = prepareNotificationArtwork(null)
         val script = words.mapIndexed { idx, w ->
             "Word ${idx + 1}, ${w.word}. Meaning: ${w.englishMeaning}. Translation: ${w.translatedMeaning}."
         }
@@ -298,39 +309,73 @@ class AudiobookController(private val context: Context) {
                 previewingVoiceModuleId = null
             )
         }
-        updateForegroundMediaService("Vocabulary Revision", script.first(), isPlaying = true)
+        pushMediaNotificationUpdate()
+        speakCurrentSentence()
+    }
+
+    fun pausePlayback() {
+        val current = _state.value
+        if (current.sentences.isEmpty() || !current.isPlaying) return
+        tts?.stop()
+        _state.update { it.copy(isPlaying = false) }
+        pushMediaNotificationUpdate()
+    }
+
+    fun resumePlayback() {
+        val current = _state.value
+        if (current.sentences.isEmpty() || current.isPlaying) return
+        _state.update { it.copy(isPlaying = true) }
+        pushMediaNotificationUpdate()
         speakCurrentSentence()
     }
 
     fun togglePlayPause() {
         val current = _state.value
         if (current.sentences.isEmpty()) return
-        val currentLine = current.sentences.getOrElse(current.currentSentenceIndex) { "" }
         if (current.isPlaying) {
-            tts?.stop()
-            _state.update { it.copy(isPlaying = false) }
-            updateForegroundMediaService(current.documentTitle, currentLine, isPlaying = false)
+            pausePlayback()
         } else {
-            _state.update { it.copy(isPlaying = true) }
-            updateForegroundMediaService(current.documentTitle, currentLine, isPlaying = true)
-            speakCurrentSentence()
+            resumePlayback()
         }
     }
 
-    fun jumpToSentence(index: Int) {
+    fun jumpToSentence(index: Int, autoPlay: Boolean = true) {
         val s = _state.value
         if (s.sentences.isEmpty()) return
         val clamped = index.coerceIn(0, s.sentences.lastIndex)
         val highlights = computeHighlightsForSentence(s.sentences[clamped], clamped, s.sentences.size)
+        val shouldPlay = autoPlay || s.isPlaying
         _state.update {
             it.copy(
                 currentSentenceIndex = clamped,
                 activeHighlightBoxes = highlights,
-                isPlaying = true
+                isPlaying = shouldPlay
             )
         }
-        updateForegroundMediaService(s.documentTitle, s.sentences[clamped], isPlaying = true)
-        speakCurrentSentence()
+        pushMediaNotificationUpdate()
+        if (shouldPlay) {
+            speakCurrentSentence()
+        } else {
+            tts?.stop()
+        }
+    }
+
+    fun seekToPositionMs(positionMs: Long) {
+        val s = _state.value
+        if (s.sentences.isEmpty()) return
+        val wordsPerSec = (2.6f * s.speechRate).coerceAtLeast(1.0f)
+        val targetWords = (positionMs.coerceAtLeast(0L) / 1000f) * wordsPerSec
+        var cumulative = 0f
+        var targetIndex = s.sentences.lastIndex
+        for (i in s.sentences.indices) {
+            val w = countWords(s.sentences[i]).toFloat()
+            if (targetWords < cumulative + w * 0.65f) {
+                targetIndex = i
+                break
+            }
+            cumulative += w
+        }
+        jumpToSentence(targetIndex, autoPlay = s.isPlaying)
     }
 
     fun nextSentence() {
@@ -349,6 +394,9 @@ class AudiobookController(private val context: Context) {
         val clamped = rate.coerceIn(0.5f, 2.5f)
         tts?.setSpeechRate(clamped)
         _state.update { it.copy(speechRate = clamped) }
+        if (_state.value.sentences.isNotEmpty()) {
+            pushMediaNotificationUpdate()
+        }
         if (_state.value.isPlaying) speakCurrentSentence()
     }
 
@@ -427,6 +475,9 @@ class AudiobookController(private val context: Context) {
                 selectedVoiceName = boundVoiceName.ifBlank { it.selectedVoiceName },
                 speechPitch = 1.0f
             )
+        }
+        if (_state.value.sentences.isNotEmpty()) {
+            pushMediaNotificationUpdate()
         }
         if (restartIfPlaying) {
             speakCurrentSentence()
@@ -545,6 +596,8 @@ class AudiobookController(private val context: Context) {
         tts?.stop()
         sleepJob?.cancel()
         currentPageLineBlocks = emptyList()
+        currentCoverArtwork = null
+        AudiobookPlaybackService.currentArtwork = null
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -571,7 +624,7 @@ class AudiobookController(private val context: Context) {
                     activeHighlightBoxes = nextHighlights
                 )
             }
-            updateForegroundMediaService(cur.documentTitle, cur.sentences[nextIdx], isPlaying = true)
+            pushMediaNotificationUpdate()
             speakCurrentSentence(addLeadingBreath = true)
         } else {
             val callback = onPageFinishedCallback
@@ -657,21 +710,121 @@ class AudiobookController(private val context: Context) {
             .filter { it.length >= 2 }
             .toSet()
 
-    fun refreshNotificationIfActive() {
-        val cur = _state.value
-        if (cur.sentences.isNotEmpty()) {
-            val line = cur.sentences.getOrElse(cur.currentSentenceIndex) { "" }
-            updateForegroundMediaService(cur.documentTitle, line, isPlaying = cur.isPlaying)
+    private fun countWords(text: String): Int =
+        text.trim().split(Regex("\\s+")).count { it.isNotBlank() }.coerceAtLeast(1)
+
+    private fun computeTimelineMs(
+        sentences: List<String>,
+        currentIndex: Int,
+        speechRate: Float
+    ): Pair<Long, Long> {
+        if (sentences.isEmpty()) return 0L to 1000L
+        val wordsPerSec = (2.6f * speechRate).coerceAtLeast(1.0f)
+        val safeIdx = currentIndex.coerceIn(0, sentences.lastIndex)
+        var totalWords = 0
+        var elapsedWords = 0
+        sentences.forEachIndexed { idx, line ->
+            val w = countWords(line)
+            totalWords += w
+            if (idx < safeIdx) elapsedWords += w
+        }
+        val totalMs = ((totalWords / wordsPerSec) * 1000f).toLong().coerceAtLeast(1000L)
+        val elapsedMs = ((elapsedWords / wordsPerSec) * 1000f).toLong().coerceIn(0L, totalMs)
+        return elapsedMs to totalMs
+    }
+
+    private fun prepareNotificationArtwork(source: Bitmap?): Bitmap? {
+        return try {
+            val raw = source?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+                ?: BitmapFactory.decodeResource(context.resources, R.drawable.img_foliopdf_icon_clean)
+                ?: return null
+            val maxDim = 480
+            val scale = minOf(maxDim.toFloat() / raw.width.toFloat(), maxDim.toFloat() / raw.height.toFloat(), 1f)
+            val targetW = (raw.width * scale).toInt().coerceAtLeast(64)
+            val targetH = (raw.height * scale).toInt().coerceAtLeast(64)
+            val scaled = if (targetW != raw.width || targetH != raw.height) {
+                Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+            } else {
+                raw.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            if (source == null && raw !== scaled) {
+                raw.recycle()
+            }
+            scaled
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun updateForegroundMediaService(title: String, line: String, isPlaying: Boolean) {
+    fun refreshNotificationIfActive() {
+        val cur = _state.value
+        if (cur.sentences.isNotEmpty()) {
+            pushMediaNotificationUpdate()
+        }
+    }
+
+    private fun pushMediaNotificationUpdate() {
+        val cur = _state.value
+        if (cur.sentences.isEmpty()) return
+        val title = cur.documentTitle.ifBlank { "FolioPDF Read Aloud" }
+        val line = cur.sentences.getOrElse(cur.currentSentenceIndex) { "" }.trim()
+        val narratorName = cur.selectedVoiceModule?.displayName
+        val artist = buildString {
+            if (!narratorName.isNullOrBlank()) {
+                append(narratorName)
+                if (line.isNotBlank()) append(" • ")
+            }
+            append(line.ifBlank { "Reading aloud…" })
+        }.take(140)
+        val speedStr = when {
+            kotlin.math.abs(cur.speechRate - kotlin.math.round(cur.speechRate)) < 0.01f ->
+                "${kotlin.math.round(cur.speechRate).toInt()}.0x"
+            kotlin.math.abs(cur.speechRate * 10f - kotlin.math.round(cur.speechRate * 10f)) < 0.05f ->
+                String.format(Locale.US, "%.1fx", cur.speechRate)
+            else -> String.format(Locale.US, "%.2fx", cur.speechRate)
+        }
+        val subText = "Line ${cur.currentSentenceIndex + 1}/${cur.sentences.size} • $speedStr"
+        val (positionMs, durationMs) = computeTimelineMs(cur.sentences, cur.currentSentenceIndex, cur.speechRate)
+        AudiobookPlaybackService.currentArtwork = currentCoverArtwork
+        updateForegroundMediaService(
+            title = title,
+            artist = artist,
+            subText = subText,
+            isPlaying = cur.isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs
+        )
+    }
+
+    private fun updateForegroundMediaService(
+        title: String,
+        artist: String,
+        subText: String,
+        isPlaying: Boolean,
+        positionMs: Long,
+        durationMs: Long
+    ) {
         try {
+            val running = AudiobookPlaybackService.runningInstance
+            if (running != null && !isPlaying) {
+                running.applyPlaybackUpdate(
+                    title = title,
+                    artist = artist,
+                    subText = subText,
+                    isPlaying = false,
+                    positionMs = positionMs,
+                    durationMs = durationMs
+                )
+                return
+            }
             val intent = Intent(context, AudiobookPlaybackService::class.java).apply {
                 action = AudiobookPlaybackService.ACTION_UPDATE
                 putExtra(AudiobookPlaybackService.EXTRA_TITLE, title)
-                putExtra(AudiobookPlaybackService.EXTRA_SUBTITLE, line.take(120))
+                putExtra(AudiobookPlaybackService.EXTRA_SUBTITLE, artist)
+                putExtra(AudiobookPlaybackService.EXTRA_SUBTEXT, subText)
                 putExtra(AudiobookPlaybackService.EXTRA_IS_PLAYING, isPlaying)
+                putExtra(AudiobookPlaybackService.EXTRA_POSITION_MS, positionMs)
+                putExtra(AudiobookPlaybackService.EXTRA_DURATION_MS, durationMs)
             }
             if (isPlaying) {
                 ContextCompat.startForegroundService(context, intent)
@@ -679,11 +832,21 @@ class AudiobookController(private val context: Context) {
                 context.startService(intent)
             }
         } catch (_: Exception) {
+            // Fallback in case background service start is restricted by OEM battery policy
+            AudiobookPlaybackService.runningInstance?.applyPlaybackUpdate(
+                title = title,
+                artist = artist,
+                subText = subText,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs
+            )
         }
     }
 
     private fun stopForegroundMediaService() {
         try {
+            AudiobookPlaybackService.runningInstance?.releaseMediaSessionAndStop()
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(AudiobookPlaybackService.NOTIFICATION_ID)
             context.stopService(Intent(context, AudiobookPlaybackService::class.java))
@@ -749,21 +912,123 @@ class AudiobookPlaybackService : Service() {
         const val ACTION_STOP = "com.example.AUDIO_STOP"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
+        const val EXTRA_SUBTEXT = "extra_subtext"
         const val EXTRA_IS_PLAYING = "extra_is_playing"
+        const val EXTRA_POSITION_MS = "extra_position_ms"
+        const val EXTRA_DURATION_MS = "extra_duration_ms"
 
         @Volatile
         internal var activeController: AudiobookController? = null
+
+        @Volatile
+        internal var runningInstance: AudiobookPlaybackService? = null
+
+        @Volatile
+        internal var currentArtwork: Bitmap? = null
+    }
+
+    private var mediaSession: MediaSession? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        runningInstance = this
+        ensureMediaSession()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onDestroy() {
+        releaseMediaSessionOnly()
+        if (runningInstance === this) {
+            runningInstance = null
+        }
+        super.onDestroy()
+    }
+
+    private fun createOpenAppPendingIntent(): PendingIntent {
+        return PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun ensureMediaSession(): MediaSession {
+        mediaSession?.let { return it }
+        val session = MediaSession(this, "FolioPDFReadAloud").apply {
+            setSessionActivity(createOpenAppPendingIntent())
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    activeController?.resumePlayback()
+                }
+
+                override fun onPause() {
+                    activeController?.pausePlayback()
+                }
+
+                override fun onSkipToPrevious() {
+                    activeController?.prevSentence()
+                }
+
+                override fun onSkipToNext() {
+                    activeController?.nextSentence()
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    activeController?.seekToPositionMs(pos)
+                }
+
+                override fun onStop() {
+                    activeController?.stop()
+                }
+
+                override fun onCustomAction(action: String, extras: Bundle?) {
+                    if (action == ACTION_STOP) {
+                        activeController?.stop()
+                    }
+                }
+            })
+            isActive = true
+        }
+        mediaSession = session
+        return session
+    }
+
+    private fun releaseMediaSessionOnly() {
+        try {
+            mediaSession?.let { session ->
+                session.setPlaybackState(
+                    PlaybackState.Builder()
+                        .setState(PlaybackState.STATE_STOPPED, 0L, 0f)
+                        .build()
+                )
+                session.isActive = false
+                session.release()
+            }
+        } catch (_: Exception) {
+        }
+        mediaSession = null
+    }
+
+    internal fun releaseMediaSessionAndStop() {
+        releaseMediaSessionOnly()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+            stopSelf()
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        runningInstance = this
         when (intent?.action) {
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                val nm = getSystemService(NotificationManager::class.java)
-                nm?.cancel(NOTIFICATION_ID)
-                stopSelf()
+                releaseMediaSessionAndStop()
                 return START_NOT_STICKY
             }
             ACTION_PLAY_PAUSE -> {
@@ -780,11 +1045,85 @@ class AudiobookPlaybackService : Service() {
             }
         }
 
-        createChannel()
         val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "FolioPDF Read Aloud"
-        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.takeIf { it.isNotBlank() } ?: "Reading aloud…"
+        val artist = intent?.getStringExtra(EXTRA_SUBTITLE)?.takeIf { it.isNotBlank() } ?: "Reading aloud…"
+        val subText = intent?.getStringExtra(EXTRA_SUBTEXT)?.takeIf { it.isNotBlank() } ?: "Read Aloud"
         val isPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, true) ?: true
-        val notification = buildNotification(title, subtitle, isPlaying)
+        val positionMs = intent?.getLongExtra(EXTRA_POSITION_MS, 0L) ?: 0L
+        val durationMs = intent?.getLongExtra(EXTRA_DURATION_MS, 1000L) ?: 1000L
+
+        applyPlaybackUpdate(
+            title = title,
+            artist = artist,
+            subText = subText,
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs
+        )
+        return START_NOT_STICKY
+    }
+
+    internal fun applyPlaybackUpdate(
+        title: String,
+        artist: String,
+        subText: String,
+        isPlaying: Boolean,
+        positionMs: Long,
+        durationMs: Long
+    ) {
+        createChannel()
+        val session = ensureMediaSession()
+        val safeDurationMs = durationMs.coerceAtLeast(1000L)
+        val safePositionMs = positionMs.coerceIn(0L, safeDurationMs)
+        val artwork = currentArtwork?.takeIf { !it.isRecycled }
+
+        val metadataBuilder = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "FolioPDF Read Aloud")
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, safeDurationMs)
+        if (artwork != null) {
+            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
+            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork)
+            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artwork)
+        }
+        session.setMetadata(metadataBuilder.build())
+
+        val supportedActions = PlaybackState.ACTION_PLAY or
+            PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_STOP
+
+        val stopCustomAction = PlaybackState.CustomAction.Builder(
+            ACTION_STOP,
+            "Stop",
+            R.drawable.ic_media_stop_close
+        ).build()
+
+        val playbackState = PlaybackState.Builder()
+            .setActions(supportedActions)
+            .setState(
+                if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                safePositionMs,
+                if (isPlaying) 1.0f else 0.0f,
+                SystemClock.elapsedRealtime()
+            )
+            .addCustomAction(stopCustomAction)
+            .build()
+        session.setPlaybackState(playbackState)
+        session.isActive = true
+
+        val notification = buildMediaNotification(
+            session = session,
+            title = title,
+            artist = artist,
+            subText = subText,
+            isPlaying = isPlaying,
+            artwork = artwork
+        )
 
         if (isPlaying) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -797,7 +1136,6 @@ class AudiobookPlaybackService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.notify(NOTIFICATION_ID, notification)
         }
-        return START_NOT_STICKY
     }
 
     private fun createChannel() {
@@ -811,6 +1149,7 @@ class AudiobookPlaybackService : Service() {
                 ).apply {
                     description = getString(R.string.audiobook_channel_desc)
                     setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 }
                 nm.createNotificationChannel(ch)
             }
@@ -829,40 +1168,81 @@ class AudiobookPlaybackService : Service() {
         )
     }
 
-    private fun buildNotification(title: String, subtitle: String, isPlaying: Boolean): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+    private fun buildMediaNotification(
+        session: MediaSession,
+        title: String,
+        artist: String,
+        subText: String,
+        isPlaying: Boolean,
+        artwork: Bitmap?
+    ): Notification {
+        val openIntent = createOpenAppPendingIntent()
         val prevIntent = actionBroadcastPendingIntent(ACTION_PREV, 10)
         val playPauseIntent = actionBroadcastPendingIntent(ACTION_PLAY_PAUSE, 11)
-        val stopIntent = actionBroadcastPendingIntent(ACTION_STOP, 12)
+        val nextIntent = actionBroadcastPendingIntent(ACTION_NEXT, 12)
+        val stopIntent = actionBroadcastPendingIntent(ACTION_STOP, 13)
 
-        val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val playPauseLabel = if (isPlaying) "Pause" else "Play"
+        val prevAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_media_skip_prev),
+            "Previous",
+            prevIntent
+        ).build()
+        val playPauseAction = Notification.Action.Builder(
+            Icon.createWithResource(
+                this,
+                if (isPlaying) R.drawable.ic_media_pause_bars else R.drawable.ic_media_play_arrow
+            ),
+            if (isPlaying) "Pause" else "Play",
+            playPauseIntent
+        ).build()
+        val nextAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_media_skip_next),
+            "Next",
+            nextIntent
+        ).build()
+        val stopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_media_stop_close),
+            "Stop",
+            stopIntent
+        ).build()
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        val mediaStyle = Notification.MediaStyle()
+            .setMediaSession(session.sessionToken)
+            .setShowActionsInCompactView(0, 1, 2)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        builder
+            .setSmallIcon(R.drawable.ic_stat_read_aloud)
             .setContentTitle(title)
-            .setContentText(subtitle)
-            .setSubText(if (isPlaying) "Playing" else "Paused")
-            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setContentText(artist)
+            .setSubText(subText)
             .setContentIntent(openIntent)
             .setDeleteIntent(stopIntent)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
-            .setSilent(true)
             .setShowWhen(false)
             .setOngoing(isPlaying)
-            .addAction(android.R.drawable.ic_media_previous, "Previous", prevIntent)
-            .addAction(playPauseIcon, playPauseLabel, playPauseIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
-            .build()
+            .setStyle(mediaStyle)
+            .addAction(prevAction)
+            .addAction(playPauseAction)
+            .addAction(nextAction)
+            .addAction(stopAction)
+
+        if (artwork != null && !artwork.isRecycled) {
+            builder.setLargeIcon(artwork)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setColorized(true)
+        }
+
+        return builder.build()
     }
 }
 

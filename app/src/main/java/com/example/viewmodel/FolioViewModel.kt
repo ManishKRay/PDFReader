@@ -2640,6 +2640,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val s = settings.value
+            val coverArtwork = _readerState.value.pageBitmaps[0] ?: bmp
             audiobookController.startDocumentReading(
                 title = "${doc.title} • p.${pageIdx + 1}",
                 rawText = text,
@@ -2647,7 +2648,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 rate = s.ttsSpeed,
                 docId = docId,
                 pageIndex = pageIdx,
-                pageLineBlocks = lineBlocks
+                pageLineBlocks = lineBlocks,
+                coverBitmap = coverArtwork
             ) {
                 if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
                     goToPage(pageIdx + 1)
@@ -2762,6 +2764,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val s = settings.value
+            val coverArtwork = _readerState.value.pageBitmaps[0] ?: bmp
             audiobookController.startDocumentReading(
                 title = "${doc.title} • p.${pageIdx + 1}",
                 rawText = remainingText,
@@ -2769,7 +2772,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 rate = s.ttsSpeed,
                 docId = docId,
                 pageIndex = pageIdx,
-                pageLineBlocks = remainingBlocks
+                pageLineBlocks = remainingBlocks,
+                coverBitmap = coverArtwork
             ) {
                 if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
                     goToPage(pageIdx + 1)
