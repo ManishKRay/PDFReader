@@ -119,15 +119,15 @@ internal fun ReaderViewSettingsSheet(
     onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    FolioModalDialog(
+    FolioBottomSheet(
         onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 580.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
@@ -441,14 +441,12 @@ internal fun ReaderOptionsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val isDriveBacked = doc.driveFileId.isNotBlank()
-    FolioModalDialog(
+    FolioBottomSheet(
         onDismissRequest = onDismiss
     ) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 580.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 32.dp)
         ) {
             item {
                 Row(
@@ -552,13 +550,14 @@ internal fun ReaderPagesGridSheet(
     onOpenGoToPageDialog: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    FolioModalDialog(
+    FolioBottomSheet(
         onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 18.dp)
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -650,26 +649,22 @@ internal fun ReaderExportAsSheet(
     onExportHighlights: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    FolioAlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                "Export \"$docTitle\" as…",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
-                SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
-                SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
-            }
-        },
-        confirmButton = {
-            FolioDialogCancelButton(text = "Close", onClick = onDismiss)
+    FolioBottomSheet(
+        onDismissRequest = onDismiss
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Text("Export \"$docTitle\" as…", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(10.dp))
+            SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
+            SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
+            SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
         }
-    )
+    }
 }
 
 @Composable
@@ -778,13 +773,14 @@ internal fun ReaderMoreToolsSheet(
         ColoredToolTile("View Mode", Icons.Default.AutoStories, Color(0xFF94A3B8)) { onDismiss(); onOpenViewSettings() }
     )
 
-    FolioModalDialog(
+    FolioBottomSheet(
         onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 18.dp),
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text("More tools", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)

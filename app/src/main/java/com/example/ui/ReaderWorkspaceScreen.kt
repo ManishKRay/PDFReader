@@ -2010,7 +2010,7 @@ fun ReaderWorkspaceScreen(
                 )
             }
 
-            // Unified Tap-to-Meaning Dictionary Dialog (matches FolioAlertDialog across all screens)
+            // Clean Tap-to-Meaning Dictionary Floating Card (keeps tapped PDF word visible above!)
             if (wordLookup != null) {
                 DictionaryPopupCard(
                     lookup = wordLookup,
@@ -2028,7 +2028,11 @@ fun ReaderWorkspaceScreen(
                         onDismissWordLookup()
                         onOpenVocabularyTab()
                     },
-                    onDismiss = onDismissWordLookup
+                    onDismiss = onDismissWordLookup,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(14.dp)
                 )
             }
             }
@@ -2819,15 +2823,12 @@ fun ReaderWorkspaceScreen(
     }
 
     if (showTocBookmarksSheet) {
-        FolioModalDialog(
+        FolioBottomSheet(
             onDismissRequest = { showTocBookmarksSheet = false }
         ) {
             val tocItems = remember(activeDoc.tocJson) { parseTocJson(activeDoc.tocJson) }
             LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 520.dp),
-                contentPadding = PaddingValues(18.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item { Text("Table of Contents", style = MaterialTheme.typography.titleLarge) }
@@ -2881,10 +2882,10 @@ fun ReaderWorkspaceScreen(
     }
 
     if (showAnnotationsDrawer) {
-        FolioModalDialog(
+        FolioBottomSheet(
             onDismissRequest = { showAnnotationsDrawer = false }
         ) {
-            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("Comment List (${annotations.size})", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     OutlinedButton(onClick = { onExportHighlights(); showAnnotationsDrawer = false }) {

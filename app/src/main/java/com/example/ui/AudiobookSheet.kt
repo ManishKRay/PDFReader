@@ -148,6 +148,7 @@ fun AudiobookBottomSheet(
     onToggleAutoPageTurn: (Boolean) -> Unit,
     onToggleSmartClean: (Boolean) -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var subView by remember { mutableStateOf(AudiobookSubView.PLAYER) }
 
     val sheetSurface = MaterialTheme.colorScheme.surface
@@ -155,15 +156,10 @@ fun AudiobookBottomSheet(
     val sheetSubtle = MaterialTheme.colorScheme.onSurfaceVariant
     val accentBlue = MaterialTheme.colorScheme.primary
 
-    FolioModalDialog(
-        onDismissRequest = onDismiss
+    FolioBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 620.dp)
-                .padding(top = 12.dp, bottom = 6.dp)
-        ) {
         when (subView) {
             AudiobookSubView.PLAYER -> MinimalistPlayerView(
                 audioState = audioState,
@@ -236,7 +232,6 @@ fun AudiobookBottomSheet(
                 onStartPageRead = onStartPageRead,
                 onJumpToSentence = onJumpToSentence
             )
-        }
         }
     }
 }

@@ -551,36 +551,38 @@ fun HomeLibraryScreen(
     }
 
     if (showQuickAddSheet) {
-        FolioAlertDialog(
-            onDismissRequest = { showQuickAddSheet = false },
-            title = { Text("Add Folder or Upload") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QuickAddOptionRow(
-                        icon = Icons.Default.Cloud,
-                        tint = Color(0xFF10B981),
-                        title = "Sync Backup/FolioPDF (Google Drive)",
-                        testTag = "sync_google_drive_folder_button"
-                    ) {
-                        showQuickAddSheet = false
-                        onFilterChange(LibraryFilter.DRIVE)
-                        if (!driveState.isConnected) onConnectGoogleDrive()
-                    }
-                    QuickAddOptionRow(
-                        icon = Icons.Default.CreateNewFolder,
-                        tint = Color(0xFFF59E0B),
-                        title = "Add folder from device",
-                        testTag = "add_device_folder_button"
-                    ) {
-                        showQuickAddSheet = false
-                        onPickDeviceFolder()
-                    }
+        FolioBottomSheet(
+            onDismissRequest = { showQuickAddSheet = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Add Folder", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                QuickAddOptionRow(
+                    icon = Icons.Default.Cloud,
+                    tint = Color(0xFF10B981),
+                    title = "Sync Backup/FolioPDF (Google Drive)",
+                    testTag = "sync_google_drive_folder_button"
+                ) {
+                    showQuickAddSheet = false
+                    onFilterChange(LibraryFilter.DRIVE)
+                    if (!driveState.isConnected) onConnectGoogleDrive()
                 }
-            },
-            confirmButton = {
-                FolioDialogCancelButton(text = "Close", onClick = { showQuickAddSheet = false })
+                QuickAddOptionRow(
+                    icon = Icons.Default.CreateNewFolder,
+                    tint = Color(0xFFF59E0B),
+                    title = "Add folder from device",
+                    testTag = "add_device_folder_button"
+                ) {
+                    showQuickAddSheet = false
+                    onPickDeviceFolder()
+                }
             }
-        )
+        }
     }
 
     passwordTargetDoc?.let { doc ->
