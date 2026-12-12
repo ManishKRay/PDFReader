@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.OfflineDictionary
 import com.example.data.SupportedLanguage
@@ -263,81 +264,152 @@ fun VocabVaultScreen(
                     }
                 }
 
-                // Live Online Dictionary Lookup Result Card (unified crisp solid theme)
+                // Live Online Dictionary Lookup Result Dialog (unified FolioAlertDialog matching all app dialogs)
                 if (onlineLookup != null) {
-                    Surface(
-                        shape = FolioDialogShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        tonalElevation = 0.dp,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("vocab_online_lookup_card")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                    FolioAlertDialog(
+                        onDismissRequest = onClearOnlineLookup,
+                        modifier = Modifier.testTag("vocab_online_lookup_card"),
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Text(
-                                    text = "${onlineLookup.word} (${onlineLookup.partOfSpeech})",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
+                                    text = onlineLookup.word,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
-                                if (onlineLookup.isLoading) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shape = FolioDialogInputShape,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Text(
+                                        text = onlineLookup.partOfSpeech,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
                                 }
-                                IconButton(onClick = { onSpeakWord(onlineLookup.word) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce", modifier = Modifier.size(18.dp))
-                                }
-                                IconButton(onClick = onClearOnlineLookup, modifier = Modifier.size(30.dp)) {
-                                    Icon(Icons.Default.Close, contentDescription = "Close lookup", modifier = Modifier.size(18.dp))
-                                }
-                            }
-                            if (onlineLookup.translatedMeaning.isNotBlank()) {
-                                Text(
-                                    text = "${language.displayName}: ${onlineLookup.translatedMeaning}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            Text(
-                                text = "English: ${onlineLookup.englishMeaning}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            if (onlineLookup.exampleSentence.isNotBlank()) {
-                                Text(
-                                    text = "\"${onlineLookup.exampleSentence}\"",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (!onlineLookup.isLoading) {
-                                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                                    FolioDialogConfirmButton(
-                                        text = "Save",
-                                        onClick = {
-                                            onSaveWord(
-                                                onlineLookup.word,
-                                                onlineLookup.partOfSpeech,
-                                                onlineLookup.englishMeaning,
-                                                onlineLookup.translatedMeaning.ifBlank { onlineLookup.englishMeaning },
-                                                onlineLookup.topicTag,
-                                                onlineLookup.exampleSentence
-                                            )
-                                        },
-                                        modifier = Modifier.testTag("vocab_save_online_lookup_button")
+                                Spacer(Modifier.weight(1f))
+                                IconButton(
+                                    onClick = { onSpeakWord(onlineLookup.word) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.VolumeUp,
+                                        contentDescription = "Pronounce",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                if (onlineLookup.isLoading) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        Text(
+                                            text = "Looking up meaning…",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                } else {
+                                    if (onlineLookup.translatedMeaning.isNotBlank() && onlineLookup.translatedMeaning != "—") {
+                                        Surface(
+                                            shape = FolioDialogInputShape,
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = language.nativeLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = onlineLookup.translatedMeaning,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (onlineLookup.englishMeaning.isNotBlank()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "English",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = onlineLookup.englishMeaning,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                    if (onlineLookup.exampleSentence.isNotBlank()) {
+                                        Text(
+                                            text = "“${onlineLookup.exampleSentence}”",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            if (!onlineLookup.isLoading && !onlineLookup.isSavedInVocabulary) {
+                                FolioDialogConfirmButton(
+                                    text = "Save",
+                                    onClick = {
+                                        onSaveWord(
+                                            onlineLookup.word,
+                                            onlineLookup.partOfSpeech,
+                                            onlineLookup.englishMeaning,
+                                            onlineLookup.translatedMeaning.ifBlank { onlineLookup.englishMeaning },
+                                            onlineLookup.topicTag,
+                                            onlineLookup.exampleSentence
+                                        )
+                                        onClearOnlineLookup()
+                                    },
+                                    modifier = Modifier.testTag("vocab_save_online_lookup_button")
+                                )
+                            } else {
+                                FolioDialogConfirmButton(
+                                    text = if (onlineLookup.isSavedInVocabulary) "Saved" else "OK",
+                                    enabled = !onlineLookup.isLoading,
+                                    onClick = onClearOnlineLookup
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            FolioDialogCancelButton(
+                                text = "Close",
+                                onClick = onClearOnlineLookup
+                            )
                         }
-                    }
-                } else if (offlineDictMatch != null) {
+                    )
+                }
+                if (onlineLookup == null && offlineDictMatch != null) {
                     Surface(
                         shape = FolioDialogShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,

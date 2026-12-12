@@ -72,15 +72,121 @@ object GoogleDriveEngine {
     private const val MIME_GOOGLE_SLIDE = "application/vnd.google-apps.presentation"
     private const val SYNC_FOLDER_NAME = ".FolioPDF_Sync"
     private const val SYNC_FILE_PREFIX = "folio_sync_"
+    const val BACKUP_PARENT_FOLDER = "Backup"
+    const val FOLIO_ROOT_FOLDER = "FolioPDF"
+    const val FOLIO_ROOT_DISPLAY_PATH = "Backup/FolioPDF"
 
-    // Fast in-memory cache of driveFileId -> sidecarJsonFileId & sync folder ID
+    // Fast in-memory cache of driveFileId -> sidecarJsonFileId & scoped Backup/FolioPDF folder IDs
     private val sidecarIdCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile
     private var cachedSyncFolderId: String? = null
+    @Volatile
+    private var cachedBackupFolderId: String? = null
+    @Volatile
+    private var cachedFolioRootFolderId: String? = null
 
     fun clearAccountCaches() {
         sidecarIdCache.clear()
         cachedSyncFolderId = null
+        cachedBackupFolderId = null
+        cachedFolioRootFolderId = null
+    }
+
+    /**
+     * Finds or creates a single subfolder directly inside [parentId].
+     */
+    private fun findOrCreateChildFolder(
+        accessToken: String,
+        parentId: String,
+        folderName: String
+    ): Result<String> {
+        return try {
+            val safeName = folderName.replace("'", "\\'")
+            val safeParent = parentId.replace("'", "\\'")
+            val q = URLEncoder.encode(
+                "name = '$safeName' and '$safeParent' in parents and mimeType = '$MIME_FOLDER' and trashed = false",
+                "UTF-8"
+            )
+            val listUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=files(id,name)&pageSize=1&orderBy=createdTime"
+            val conn = (URL(listUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Accept", "application/json")
+            }
+            val existingId = try {
+                val code = conn.responseCode
+                if (code == 401) {
+                    return Result.failure(IllegalStateException("Google Drive session expired. Please reconnect."))
+                }
+                if (code in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    JSONObject(body).optJSONArray("files")?.optJSONObject(0)?.optString("id")?.takeIf { it.isNotBlank() }
+                } else {
+                    val err = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    Log.e(TAG, "Folder lookup '$folderName' failed ($code): $err")
+                    return Result.failure(IllegalStateException("Google Drive error ($code)"))
+                }
+            } finally {
+                conn.disconnect()
+            }
+            if (!existingId.isNullOrBlank()) {
+                return Result.success(existingId)
+            }
+
+            // Create folder strictly inside parentId
+            val createConn = (URL("https://www.googleapis.com/drive/v3/files?fields=id").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                val meta = JSONObject().apply {
+                    put("name", folderName)
+                    put("mimeType", MIME_FOLDER)
+                    put("parents", JSONArray().put(parentId))
+                }.toString().toByteArray(Charsets.UTF_8)
+                createConn.outputStream.use { it.write(meta) }
+                val code = createConn.responseCode
+                if (code == 401) {
+                    return Result.failure(IllegalStateException("Google Drive session expired. Please reconnect."))
+                }
+                if (code !in 200..299) {
+                    val err = createConn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    Log.e(TAG, "Folder create '$folderName' failed ($code): $err")
+                    return Result.failure(IllegalStateException("Could not create $folderName folder ($code)"))
+                }
+                val body = createConn.inputStream.bufferedReader().use { it.readText() }
+                val newId = JSONObject(body).optString("id")
+                if (newId.isBlank()) Result.failure(IllegalStateException("Google Drive did not return folder ID."))
+                else Result.success(newId)
+            } finally {
+                createConn.disconnect()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to resolve folder '$folderName'", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Strictly resolves (or creates) `Backup/FolioPDF` in Google Drive.
+     * FolioPDF ONLY accesses files and subfolders inside `Backup/FolioPDF`.
+     */
+    suspend fun ensureFolioBackupRootFolder(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
+        cachedFolioRootFolderId?.let { return@withContext Result.success(it) }
+        val backupId = cachedBackupFolderId ?: findOrCreateChildFolder(accessToken, "root", BACKUP_PARENT_FOLDER)
+            .getOrElse { return@withContext Result.failure(it) }
+            .also { cachedBackupFolderId = it }
+        val folioId = findOrCreateChildFolder(accessToken, backupId, FOLIO_ROOT_FOLDER)
+            .getOrElse { return@withContext Result.failure(it) }
+            .also { cachedFolioRootFolderId = it }
+        Result.success(folioId)
     }
 
     suspend fun fetchAccountProfile(accessToken: String): Result<DriveUserProfile> = withContext(Dispatchers.IO) {
@@ -140,14 +246,20 @@ object GoogleDriveEngine {
     }
 
     /**
-     * Lists folders and supported documents directly inside the given Google Drive folder.
+     * Lists folders and supported documents directly inside the given Google Drive folder,
+     * strictly restricted to `Backup/FolioPDF` and its subfolders (never lists My Drive root).
      */
     suspend fun listFolderChildren(
         accessToken: String,
-        folderId: String = "root"
+        folderId: String = ""
     ): Result<List<DriveItem>> = withContext(Dispatchers.IO) {
         try {
-            val safeFolderId = folderId.replace("'", "\\'")
+            val resolvedFolderId = if (folderId.isBlank() || folderId == "root") {
+                ensureFolioBackupRootFolder(accessToken).getOrElse { return@withContext Result.failure(it) }
+            } else {
+                folderId
+            }
+            val safeFolderId = resolvedFolderId.replace("'", "\\'")
             val query = "'$safeFolderId' in parents and trashed = false"
             val encodedQ = URLEncoder.encode(query, "UTF-8")
             val fields = URLEncoder.encode("files(id,name,mimeType,size,modifiedTime)", "UTF-8")
@@ -213,55 +325,18 @@ object GoogleDriveEngine {
 
     private fun findOrCreateSyncFolder(accessToken: String): String? {
         cachedSyncFolderId?.let { return it }
-        try {
-            val q = URLEncoder.encode("name = '$SYNC_FOLDER_NAME' and mimeType = '$MIME_FOLDER' and trashed = false", "UTF-8")
-            val listUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=files(id)&pageSize=1"
-            val conn = (URL(listUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("Authorization", "Bearer $accessToken")
-            }
-            val existingId = try {
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    JSONObject(body).optJSONArray("files")?.optJSONObject(0)?.optString("id")?.takeIf { it.isNotBlank() }
-                } else null
-            } finally {
-                conn.disconnect()
-            }
-            if (existingId != null) {
-                cachedSyncFolderId = existingId
-                return existingId
-            }
-
-            // Create hidden sync folder once
-            val createConn = (URL("https://www.googleapis.com/drive/v3/files?fields=id").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("Authorization", "Bearer $accessToken")
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            }
-            val createdId = try {
-                val meta = JSONObject().apply {
-                    put("name", SYNC_FOLDER_NAME)
-                    put("mimeType", MIME_FOLDER)
-                }.toString().toByteArray(Charsets.UTF_8)
-                createConn.outputStream.use { it.write(meta) }
-                if (createConn.responseCode in 200..299) {
-                    val body = createConn.inputStream.bufferedReader().use { it.readText() }
-                    JSONObject(body).optString("id").takeIf { it.isNotBlank() }
-                } else null
-            } finally {
-                createConn.disconnect()
-            }
-            if (createdId != null) cachedSyncFolderId = createdId
-            return createdId
+        return try {
+            // Keep .FolioPDF_Sync strictly inside Backup/FolioPDF so FolioPDF never writes outside it
+            val backupId = cachedBackupFolderId ?: findOrCreateChildFolder(accessToken, "root", BACKUP_PARENT_FOLDER)
+                .getOrNull()?.also { cachedBackupFolderId = it } ?: return null
+            val folioRootId = cachedFolioRootFolderId ?: findOrCreateChildFolder(accessToken, backupId, FOLIO_ROOT_FOLDER)
+                .getOrNull()?.also { cachedFolioRootFolderId = it } ?: return null
+            val syncId = findOrCreateChildFolder(accessToken, folioRootId, SYNC_FOLDER_NAME).getOrNull()
+            if (!syncId.isNullOrBlank()) cachedSyncFolderId = syncId
+            syncId
         } catch (e: Exception) {
             Log.w(TAG, "Sync folder lookup/create failed", e)
-            return null
+            null
         }
     }
 
@@ -465,17 +540,21 @@ object GoogleDriveEngine {
     }
 
     /**
-     * Uploads a local PDF to Google Drive (My Drive root) and returns Pair(driveFileId, modifiedTime).
+     * Uploads a local PDF strictly inside `Backup/FolioPDF` (or a subfolder inside it)
+     * and returns Pair(driveFileId, modifiedTime).
      */
     suspend fun uploadNewPdfToGoogleDrive(
         accessToken: String,
         localPdfFile: File,
-        title: String
+        title: String,
+        targetFolderId: String? = null
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         if (!localPdfFile.exists() || localPdfFile.length() == 0L) {
             return@withContext Result.failure(IllegalStateException("PDF file not found."))
         }
         try {
+            val parentFolderId = targetFolderId?.takeIf { it.isNotBlank() && it != "root" }
+                ?: ensureFolioBackupRootFolder(accessToken).getOrElse { return@withContext Result.failure(it) }
             val fileName = if (title.endsWith(".pdf", ignoreCase = true)) title else "$title.pdf"
             val boundary = "folio_pdf_upload_${System.currentTimeMillis()}"
             val metaPart = buildString {
@@ -484,6 +563,7 @@ object GoogleDriveEngine {
                 append(JSONObject().apply {
                     put("name", fileName)
                     put("mimeType", "application/pdf")
+                    put("parents", JSONArray().put(parentFolderId))
                 }.toString())
                 append("\r\n--").append(boundary).append("\r\n")
                 append("Content-Type: application/pdf\r\n\r\n")

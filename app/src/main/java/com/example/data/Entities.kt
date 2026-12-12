@@ -74,7 +74,7 @@ data class DocumentEntity(
     val driveFileId: String = "",
     val driveModifiedTime: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val lastOpenedAt: Long = System.currentTimeMillis()
+    val lastOpenedAt: Long = 0L
 )
 
 @Entity(

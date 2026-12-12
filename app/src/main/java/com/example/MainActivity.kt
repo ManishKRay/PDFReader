@@ -236,6 +236,18 @@ private fun FolioAppShell(
         if (uris.isNotEmpty()) viewModel.importDocuments(uris)
     }
 
+    // Zero-Permission SAF picker to upload PDF(s) directly to Google Drive Backup/FolioPDF
+    var pendingDriveUploadAuthAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val driveUploadPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.uploadDevicePdfUrisToBackupDrive(uris) {
+                pendingDriveUploadAuthAction?.invoke()
+            }
+        }
+    }
+
     // Zero-Permission Storage Access Framework folder tree picker
     val folderTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -793,6 +805,13 @@ private fun FolioAppShell(
                             onRefreshDriveFolder = viewModel::refreshCurrentDriveFolder,
                             onOpenDriveFile = viewModel::openDriveFile,
                             onSyncDriveFolder = viewModel::syncGoogleDriveFolder,
+                            onUploadDocumentToDrive = { doc ->
+                                viewModel.uploadDocumentToBackupDrive(doc, launchGoogleDriveAuth)
+                            },
+                            onUploadDevicePdfToDrive = {
+                                pendingDriveUploadAuthAction = launchGoogleDriveAuth
+                                driveUploadPickerLauncher.launch(arrayOf("application/pdf"))
+                            },
                             onTogglePinFolder = viewModel::togglePinFolder,
                             onAddFolderHomeShortcut = viewModel::pinFolderToAndroidHomeScreen,
                             onRemoveFolder = viewModel::removeFolder,

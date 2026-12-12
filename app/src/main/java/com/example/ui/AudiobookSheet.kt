@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -147,22 +148,22 @@ fun AudiobookBottomSheet(
     onToggleAutoPageTurn: (Boolean) -> Unit,
     onToggleSmartClean: (Boolean) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var subView by remember { mutableStateOf(AudiobookSubView.PLAYER) }
 
-    val sheetBg = MaterialTheme.colorScheme.surface
-    val sheetSurface = MaterialTheme.colorScheme.surfaceContainerHigh
+    val sheetSurface = MaterialTheme.colorScheme.surface
     val sheetInk = MaterialTheme.colorScheme.onSurface
     val sheetSubtle = MaterialTheme.colorScheme.onSurfaceVariant
     val accentBlue = MaterialTheme.colorScheme.primary
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = sheetBg,
-        contentColor = sheetInk,
-        tonalElevation = 0.dp
+    FolioModalDialog(
+        onDismissRequest = onDismiss
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .padding(top = 12.dp, bottom = 6.dp)
+        ) {
         when (subView) {
             AudiobookSubView.PLAYER -> MinimalistPlayerView(
                 audioState = audioState,
@@ -235,6 +236,7 @@ fun AudiobookBottomSheet(
                 onStartPageRead = onStartPageRead,
                 onJumpToSentence = onJumpToSentence
             )
+        }
         }
     }
 }

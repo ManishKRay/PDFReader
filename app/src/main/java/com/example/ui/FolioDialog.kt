@@ -114,6 +114,38 @@ fun FolioAlertDialog(
 }
 
 /**
+ * Unified solid dialog container for rich menus, settings panels, and sheets
+ * (View settings, Read aloud, Bookmarks, More tools, Add folder, etc.) so every
+ * overlay across FolioPDF matches the exact same crisp matte 8dp dialog box design.
+ */
+@Composable
+fun FolioModalDialog(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false),
+    content: @Composable () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = properties
+    ) {
+        Surface(
+            modifier = modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(min = 280.dp, max = 460.dp),
+            shape = FolioDialogShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 0.dp,
+            shadowElevation = 24.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            content()
+        }
+    }
+}
+
+/**
  * Pill-shaped outlined Cancel / Secondary button matching the crisp dialog style.
  */
 @Composable

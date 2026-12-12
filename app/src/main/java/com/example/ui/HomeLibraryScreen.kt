@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -145,6 +146,8 @@ fun HomeLibraryScreen(
     onRefreshDriveFolder: () -> Unit,
     onOpenDriveFile: (DriveItem) -> Unit,
     onSyncDriveFolder: (String, String) -> Unit,
+    onUploadDocumentToDrive: (DocumentEntity) -> Unit = {},
+    onUploadDevicePdfToDrive: () -> Unit = {},
     onTogglePinFolder: (String) -> Unit,
     onAddFolderHomeShortcut: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
@@ -362,6 +365,7 @@ fun HomeLibraryScreen(
                     GoogleDriveBrowserPane(
                         driveState = driveState,
                         linkedAccounts = settings.linkedGoogleAccounts,
+                        localDocuments = documents,
                         onConnect = onConnectGoogleDrive,
                         onAddAccount = onAddGoogleAccount,
                         onSwitchAccount = onSwitchGoogleAccount,
@@ -372,6 +376,8 @@ fun HomeLibraryScreen(
                         onRefresh = onRefreshDriveFolder,
                         onOpenFile = onOpenDriveFile,
                         onSyncFolder = onSyncDriveFolder,
+                        onUploadDocument = onUploadDocumentToDrive,
+                        onUploadDevicePdf = onUploadDevicePdfToDrive,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -489,6 +495,7 @@ fun HomeLibraryScreen(
                                 passwordInput = ""
                             },
                             onPinToHome = onPinToHome,
+                            onUploadToDrive = onUploadDocumentToDrive,
                             onPrint = onPrint,
                             onDelete = onDelete,
                             modifier = Modifier.weight(1f)
@@ -519,6 +526,7 @@ fun HomeLibraryScreen(
                             passwordInput = ""
                         },
                         onPinToHome = onPinToHome,
+                        onUploadToDrive = onUploadDocumentToDrive,
                         onPrint = onPrint,
                         onDelete = onDelete,
                         modifier = Modifier.weight(1f)
@@ -543,41 +551,36 @@ fun HomeLibraryScreen(
     }
 
     if (showQuickAddSheet) {
-        ModalBottomSheet(
+        FolioAlertDialog(
             onDismissRequest = { showQuickAddSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 0.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("Add Folder", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                QuickAddOptionRow(
-                    icon = Icons.Default.Cloud,
-                    tint = Color(0xFF10B981),
-                    title = "Add Google Drive folder",
-                    testTag = "sync_google_drive_folder_button"
-                ) {
-                    showQuickAddSheet = false
-                    onFilterChange(LibraryFilter.DRIVE)
-                    if (!driveState.isConnected) onConnectGoogleDrive()
+            title = { Text("Add Folder or Upload") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    QuickAddOptionRow(
+                        icon = Icons.Default.Cloud,
+                        tint = Color(0xFF10B981),
+                        title = "Sync Backup/FolioPDF (Google Drive)",
+                        testTag = "sync_google_drive_folder_button"
+                    ) {
+                        showQuickAddSheet = false
+                        onFilterChange(LibraryFilter.DRIVE)
+                        if (!driveState.isConnected) onConnectGoogleDrive()
+                    }
+                    QuickAddOptionRow(
+                        icon = Icons.Default.CreateNewFolder,
+                        tint = Color(0xFFF59E0B),
+                        title = "Add folder from device",
+                        testTag = "add_device_folder_button"
+                    ) {
+                        showQuickAddSheet = false
+                        onPickDeviceFolder()
+                    }
                 }
-                QuickAddOptionRow(
-                    icon = Icons.Default.CreateNewFolder,
-                    tint = Color(0xFFF59E0B),
-                    title = "Add folder from device",
-                    testTag = "add_device_folder_button"
-                ) {
-                    showQuickAddSheet = false
-                    onPickDeviceFolder()
-                }
+            },
+            confirmButton = {
+                FolioDialogCancelButton(text = "Close", onClick = { showQuickAddSheet = false })
             }
-        }
+        )
     }
 
     passwordTargetDoc?.let { doc ->
@@ -814,6 +817,7 @@ private fun FoldersDirectoryPane(
 private fun GoogleDriveBrowserPane(
     driveState: GoogleDriveUiState,
     linkedAccounts: List<LinkedGoogleAccount>,
+    localDocuments: List<DocumentEntity>,
     onConnect: () -> Unit,
     onAddAccount: () -> Unit,
     onSwitchAccount: (String) -> Unit,
@@ -824,9 +828,12 @@ private fun GoogleDriveBrowserPane(
     onRefresh: () -> Unit,
     onOpenFile: (DriveItem) -> Unit,
     onSyncFolder: (String, String) -> Unit,
+    onUploadDocument: (DocumentEntity) -> Unit,
+    onUploadDevicePdf: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAccountSwitcher by remember { mutableStateOf(false) }
+    var showUploadPickerDialog by remember { mutableStateOf(false) }
 
     if (!driveState.isConnected) {
         Box(
@@ -854,7 +861,12 @@ private fun GoogleDriveBrowserPane(
                         modifier = Modifier.size(34.dp)
                     )
                 }
-                Text("Google Drive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Google Drive Backup", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    "Sync & upload PDFs strictly inside Backup/FolioPDF only.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (!driveState.errorMessage.isNullOrBlank()) {
                     Text(
                         text = driveState.errorMessage,
@@ -1078,35 +1090,141 @@ private fun GoogleDriveBrowserPane(
             )
         }
 
-        // 1-Tap Sync Current Google Drive Folder button
+        // 1-Tap Sync Backup/FolioPDF & Upload PDF Action Row
         if (currentFolder != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
                 Button(
                     enabled = !driveState.isSyncingFolder,
                     onClick = { onSyncFolder(currentFolder.id, currentFolder.name) },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = FolioDialogInputShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
                         .testTag("drive_sync_current_folder_button")
                 ) {
-                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         text = if (driveState.isSyncingFolder) {
                             driveState.syncStatusText.ifBlank { "Syncing…" }
                         } else {
-                            "Sync \"${currentFolder.name}\" folder"
+                            "Sync Folder"
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                OutlinedButton(
+                    enabled = !driveState.isSyncingFolder,
+                    onClick = { showUploadPickerDialog = true },
+                    shape = FolioDialogInputShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("drive_upload_pdf_button")
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Upload PDF", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
+        }
+
+        if (showUploadPickerDialog) {
+            val pdfDocs = remember(localDocuments) {
+                localDocuments.filter { it.format == DocFormat.PDF.name && !it.isPasswordLocked }
+            }
+            FolioAlertDialog(
+                onDismissRequest = { showUploadPickerDialog = false },
+                title = { Text("Upload to Backup/FolioPDF") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = {
+                                showUploadPickerDialog = false
+                                onUploadDevicePdf()
+                            },
+                            shape = FolioDialogInputShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("drive_upload_from_device_btn")
+                        ) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Choose PDF from device")
+                        }
+                        if (pdfDocs.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "Or upload from your library",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                pdfDocs.forEach { doc ->
+                                    Surface(
+                                        onClick = {
+                                            showUploadPickerDialog = false
+                                            onUploadDocument(doc)
+                                        },
+                                        shape = FolioDialogInputShape,
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.PictureAsPdf,
+                                                contentDescription = null,
+                                                tint = Color(0xFFEF4444),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = doc.title,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (doc.driveFileId.isNotBlank()) {
+                                                Icon(
+                                                    Icons.Default.CloudDone,
+                                                    contentDescription = "Synced",
+                                                    tint = Color(0xFF10B981),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    FolioDialogCancelButton(text = "Close", onClick = { showUploadPickerDialog = false })
+                }
+            )
         }
 
         if (driveState.isSyncingFolder) {
@@ -1217,6 +1335,7 @@ private fun DocumentCollectionContent(
     onRemoveFromRecent: (DocumentEntity) -> Unit,
     onRequestPasswordToggle: (DocumentEntity) -> Unit,
     onPinToHome: (DocumentEntity) -> Unit,
+    onUploadToDrive: (DocumentEntity) -> Unit = {},
     onPrint: (DocumentEntity) -> Unit,
     onDelete: (DocumentEntity) -> Unit,
     modifier: Modifier = Modifier
@@ -1289,6 +1408,7 @@ private fun DocumentCollectionContent(
                     onRemoveFromRecent = { onRemoveFromRecent(doc) },
                     onRequestPasswordToggle = { onRequestPasswordToggle(doc) },
                     onPinToHome = { onPinToHome(doc) },
+                    onUploadToDrive = { onUploadToDrive(doc) },
                     onPrint = { onPrint(doc) },
                     onDelete = { onDelete(doc) }
                 )
@@ -1349,6 +1469,7 @@ private fun CleanDocumentListRow(
     onRemoveFromRecent: () -> Unit,
     onRequestPasswordToggle: () -> Unit,
     onPinToHome: () -> Unit,
+    onUploadToDrive: () -> Unit = {},
     onPrint: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1494,6 +1615,13 @@ private fun CleanDocumentListRow(
                     leadingIcon = { Icon(Icons.Default.AddToHomeScreen, null) },
                     onClick = { menuExpanded = false; onPinToHome() }
                 )
+                if (format == DocFormat.PDF) {
+                    DropdownMenuItem(
+                        text = { Text(if (doc.driveFileId.isNotBlank()) "Sync to Backup/FolioPDF" else "Upload to Backup/FolioPDF") },
+                        leadingIcon = { Icon(if (doc.driveFileId.isNotBlank()) Icons.Default.CloudDone else Icons.Default.CloudUpload, null) },
+                        onClick = { menuExpanded = false; onUploadToDrive() }
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("Print") },
                     leadingIcon = { Icon(Icons.Default.Print, null) },

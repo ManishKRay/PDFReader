@@ -482,6 +482,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Document is AES-256 locked. Unlock it first from Tools or menu.")
                 return@launch
             }
+            // Mark lastOpenedAt ONLY when a user actually opens a PDF so folder imports never flood Recent
+            repository.updateProgress(docId, doc.currentPage)
             val changedDoc = _readerState.value.activeDocId != docId
             _activeDocIdFlow.value = docId
             val activeLang = _readerState.value.wholeViewTranslationLanguage ?: settings.value.language
@@ -577,6 +579,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Unlock \"${secondDoc.title}\" before opening in split window.")
                 return@launch
             }
+            repository.updateProgress(secondDocId, secondDoc.currentPage)
             val startPage = secondDoc.currentPage.coerceIn(0, (secondDoc.pageCount - 1).coerceAtLeast(0))
             val bmp = if (secondDoc.format == DocFormat.PDF.name) {
                 renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, secondDoc), startPage, targetWidthPx = 760)
@@ -2377,14 +2380,17 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             it.isNotBlank() && !it.equals(cleanedWord, ignoreCase = true)
         } ?: ""
 
-        // 2. Fallback to Google ML Kit on-device translator for target language meaning
+        // 2. Fallback to Google ML Kit on-device translator for target language meaning (strictly validated)
         if (finalTranslated.isBlank() && lang != SupportedLanguage.ENGLISH) {
-            finalTranslated = try {
+            val offlineRaw = try {
                 OnDeviceTranslator.translateText(cleanedWord, lang)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 ""
+            }
+            if (OnlineDictionaryEngine.isCleanTargetTranslation(offlineRaw, cleanedWord, lang)) {
+                finalTranslated = offlineRaw.trim()
             }
         }
 
@@ -3014,10 +3020,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     if (isSwitchingAccount) "" else it.activeAccountName
                 },
                 errorMessage = null,
-                breadcrumbs = if (silent && !isSwitchingAccount && it.breadcrumbs.isNotEmpty()) {
+                breadcrumbs = if (silent && !isSwitchingAccount && it.breadcrumbs.isNotEmpty() && it.breadcrumbs.first().id != "root") {
                     it.breadcrumbs
                 } else {
-                    listOf(DriveBreadcrumb("root", "My Drive"))
+                    listOf(DriveBreadcrumb("", GoogleDriveEngine.FOLIO_ROOT_DISPLAY_PATH))
                 }
             )
         }
@@ -3085,7 +3091,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             pendingDriveSyncTarget = null
             syncGoogleDriveFolder(pendingSync.first, pendingSync.second)
         } else if (!silent || isSwitchingAccount || _driveState.value.items.isEmpty()) {
-            loadDriveFolderInternal(_driveState.value.breadcrumbs.lastOrNull()?.id ?: "root")
+            loadDriveFolderInternal(_driveState.value.breadcrumbs.lastOrNull()?.id.orEmpty())
         }
     }
 
@@ -3183,12 +3189,69 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun saveDocumentToGoogleDriveInternal(docId: Long) {
+    fun uploadDocumentToBackupDrive(doc: DocumentEntity, onRequireGoogleSignIn: () -> Unit) {
+        if (driveAccessToken.isNullOrBlank()) {
+            pendingSaveToDriveDocId = doc.id
+            onRequireGoogleSignIn()
+        } else {
+            saveDocumentToGoogleDriveInternal(doc.id, targetFolderId = _driveState.value.breadcrumbs.lastOrNull()?.id?.takeIf { it.isNotBlank() })
+        }
+    }
+
+    fun uploadDevicePdfUrisToBackupDrive(uris: List<Uri>, onRequireGoogleSignIn: () -> Unit) {
+        if (uris.isEmpty()) return
+        val token = driveAccessToken
+        if (token.isNullOrBlank()) {
+            onRequireGoogleSignIn()
+            return
+        }
+        viewModelScope.launch {
+            _driveState.update { it.copy(isSyncingFolder = true, syncStatusText = "Uploading to Backup/FolioPDF…") }
+            var uploadedCount = 0
+            try {
+                val targetFolderId = _driveState.value.breadcrumbs.lastOrNull()?.id?.takeIf { it.isNotBlank() }
+                    ?: GoogleDriveEngine.ensureFolioBackupRootFolder(token).getOrElse { err ->
+                        emitMessage(err.localizedMessage ?: "Could not access Backup/FolioPDF")
+                        return@launch
+                    }
+                for ((idx, uri) in uris.withIndex()) {
+                    _driveState.update { it.copy(syncStatusText = "Uploading ${idx + 1}/${uris.size}…") }
+                    val imported = AllDocumentParser.importDocumentFromUri(
+                        appContext,
+                        uri,
+                        folderName = "Drive: ${GoogleDriveEngine.FOLIO_ROOT_DISPLAY_PATH}"
+                    ) ?: continue
+                    val file = File(imported.filePath)
+                    val up = GoogleDriveEngine.uploadNewPdfToGoogleDrive(token, file, imported.title, targetFolderId)
+                    up.onSuccess { (driveId, modTime) ->
+                        repository.insertDocument(
+                            imported.copy(
+                                driveFileId = driveId,
+                                driveModifiedTime = modTime,
+                                lastOpenedAt = 0L
+                            )
+                        )
+                        uploadedCount++
+                    }
+                }
+                if (uploadedCount > 0) {
+                    emitMessage("Uploaded $uploadedCount file(s) to Backup/FolioPDF")
+                    loadDriveFolderInternal(targetFolderId)
+                } else {
+                    emitMessage("No PDFs were uploaded.")
+                }
+            } finally {
+                _driveState.update { it.copy(isSyncingFolder = false, syncStatusText = "") }
+            }
+        }
+    }
+
+    private fun saveDocumentToGoogleDriveInternal(docId: Long, targetFolderId: String? = null) {
         viewModelScope.launch {
             val token = driveAccessToken ?: return@launch
             val doc = repository.getDocumentById(docId) ?: return@launch
             if (doc.format != DocFormat.PDF.name) {
-                emitMessage("Only PDF documents can be synced to Google Drive.")
+                emitMessage("Only PDF documents can be uploaded to Backup/FolioPDF.")
                 return@launch
             }
             _isToolBusy.value = true
@@ -3203,17 +3266,22 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val file = File(doc.filePath)
-                val res = GoogleDriveEngine.uploadNewPdfToGoogleDrive(token, file, doc.title)
+                val res = GoogleDriveEngine.uploadNewPdfToGoogleDrive(token, file, doc.title, targetFolderId)
                 res.onSuccess { (newDriveId, modTime) ->
                     repository.updateDriveSyncMeta(docId, newDriveId, modTime, file.length())
                     val bakedUids = anns.map { annotationSyncUid(it) }.toSet()
                     bakedPdfMetaByDriveId[newDriveId] = modTime to bakedUids
                     pushFastSidecarForDoc(docId)
-                    startDriveLiveSyncPollingIfNeeded(docId)
-                    _readerState.update { it.copy(driveSyncBadgeText = "Synced") }
-                    emitMessage("Saved to Google Drive — live multi-device sync enabled!")
+                    if (_readerState.value.activeDocId == docId) {
+                        startDriveLiveSyncPollingIfNeeded(docId)
+                        _readerState.update { it.copy(driveSyncBadgeText = "Synced") }
+                    }
+                    if (_driveState.value.isConnected) {
+                        refreshCurrentDriveFolder()
+                    }
+                    emitMessage("Uploaded \"${doc.title}\" to Backup/FolioPDF!")
                 }.onFailure { err ->
-                    val msg = err.localizedMessage ?: "Could not save to Google Drive"
+                    val msg = err.localizedMessage ?: "Could not upload to Backup/FolioPDF"
                     if (msg.contains("expired", ignoreCase = true) || msg.contains("Reconnect", ignoreCase = true)) {
                         driveAccessToken = null
                         _driveState.update { it.copy(isConnected = false) }
@@ -3268,7 +3336,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshCurrentDriveFolder() {
-        val currentId = _driveState.value.breadcrumbs.lastOrNull()?.id ?: "root"
+        val currentId = _driveState.value.breadcrumbs.lastOrNull()?.id.orEmpty()
         loadDriveFolderInternal(currentId)
     }
 
@@ -3280,11 +3348,33 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _driveState.update { it.copy(isLoading = true, errorMessage = null) }
-            val result = GoogleDriveEngine.listFolderChildren(token, folderId)
+            val resolvedId = if (folderId.isBlank() || folderId == "root") {
+                GoogleDriveEngine.ensureFolioBackupRootFolder(token).getOrElse { err ->
+                    val msg = err.localizedMessage ?: "Failed to open Backup/FolioPDF"
+                    if (msg.contains("expired", ignoreCase = true)) {
+                        driveAccessToken = null
+                        _driveState.update { it.copy(isConnected = false, isLoading = false, errorMessage = msg) }
+                    } else {
+                        _driveState.update { it.copy(isLoading = false, errorMessage = msg) }
+                    }
+                    return@launch
+                }.also { folioRootId ->
+                    _driveState.update { cur ->
+                        val updatedCrumbs = if (cur.breadcrumbs.isEmpty() || cur.breadcrumbs.first().id.isBlank() || cur.breadcrumbs.first().id == "root") {
+                            listOf(DriveBreadcrumb(folioRootId, GoogleDriveEngine.FOLIO_ROOT_DISPLAY_PATH))
+                        } else cur.breadcrumbs
+                        cur.copy(breadcrumbs = updatedCrumbs)
+                    }
+                }
+            } else {
+                folderId
+            }
+
+            val result = GoogleDriveEngine.listFolderChildren(token, resolvedId)
             result.onSuccess { items ->
                 _driveState.update { it.copy(items = items, isLoading = false, errorMessage = null) }
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Failed to load Google Drive"
+                val msg = err.localizedMessage ?: "Failed to load Backup/FolioPDF"
                 if (msg.contains("expired", ignoreCase = true)) {
                     driveAccessToken = null
                     _driveState.update { it.copy(isConnected = false, isLoading = false, errorMessage = msg) }
@@ -3301,7 +3391,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             emitMessage("Sign in to Google Drive first.")
             return
         }
-        val currentFolderName = _driveState.value.breadcrumbs.lastOrNull()?.name ?: "My Drive"
+        val currentFolderName = _driveState.value.breadcrumbs.lastOrNull()?.name ?: GoogleDriveEngine.FOLIO_ROOT_DISPLAY_PATH
         val localFolder = "Drive: $currentFolderName"
         viewModelScope.launch {
             _driveState.update { it.copy(isSyncingFolder = true, syncStatusText = "Opening ${item.name}…") }
@@ -3361,7 +3451,13 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val listRes = GoogleDriveEngine.listFolderChildren(token, folderId)
+                val resolvedFolderId = if (folderId.isBlank() || folderId == "root") {
+                    GoogleDriveEngine.ensureFolioBackupRootFolder(token).getOrElse { err ->
+                        emitMessage(err.localizedMessage ?: "Could not access Backup/FolioPDF")
+                        return@launch
+                    }
+                } else folderId
+                val listRes = GoogleDriveEngine.listFolderChildren(token, resolvedFolderId)
                 val children = listRes.getOrElse { err ->
                     val msg = err.localizedMessage ?: "Sync failed"
                     if (msg.contains("expired", ignoreCase = true)) {

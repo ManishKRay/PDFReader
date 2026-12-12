@@ -119,18 +119,15 @@ internal fun ReaderViewSettingsSheet(
     onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp
+    FolioModalDialog(
+        onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 580.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 26.dp),
+                .padding(horizontal = 20.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
@@ -444,15 +441,14 @@ internal fun ReaderOptionsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val isDriveBacked = doc.driveFileId.isNotBlank()
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp
+    FolioModalDialog(
+        onDismissRequest = onDismiss
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 32.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 580.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)
         ) {
             item {
                 Row(
@@ -536,7 +532,7 @@ internal fun ReaderOptionsBottomSheet(
                 SheetActionRow(Icons.Default.ContentCopy, "Save a copy", tag = "menu_save_copy") { onDismiss(); onSaveCopy() }
                 SheetActionRow(
                     icon = if (isDriveBacked) Icons.Default.CloudDone else Icons.Default.CloudUpload,
-                    label = if (isDriveBacked) "Sync with Google Drive now" else "Save to Google Drive",
+                    label = if (isDriveBacked) "Sync to Backup/FolioPDF now" else "Upload to Backup/FolioPDF",
                     iconTint = if (isDriveBacked) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
                     tag = "menu_save_drive"
                 ) { onDismiss(); onSaveToGoogleDrive() }
@@ -556,17 +552,13 @@ internal fun ReaderPagesGridSheet(
     onOpenGoToPageDialog: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp
+    FolioModalDialog(
+        onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 24.dp)
+                .padding(horizontal = 18.dp, vertical = 18.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -658,25 +650,26 @@ internal fun ReaderExportAsSheet(
     onExportHighlights: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(
+    FolioAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-        ) {
-            Text("Export \"$docTitle\" as…", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(10.dp))
-            SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
-            SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
-            SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
+        title = {
+            Text(
+                "Export \"$docTitle\" as…",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
+                SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
+                SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
+            }
+        },
+        confirmButton = {
+            FolioDialogCancelButton(text = "Close", onClick = onDismiss)
         }
-    }
+    )
 }
 
 @Composable
@@ -785,20 +778,16 @@ internal fun ReaderMoreToolsSheet(
         ColoredToolTile("View Mode", Icons.Default.AutoStories, Color(0xFF94A3B8)) { onDismiss(); onOpenViewSettings() }
     )
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp
+    FolioModalDialog(
+        onDismissRequest = onDismiss
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 28.dp),
+                .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("More tools", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("More tools", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             tiles.chunked(4).forEach { rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -859,32 +859,27 @@ internal fun DictionaryPopupCard(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("dictionary_popup_card"),
-        shape = FolioDialogShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp,
-        shadowElevation = 20.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    FolioAlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = modifier.testTag("dictionary_popup_card"),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(
-                    lookup.word,
+                    text = lookup.word,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(8.dp))
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = FolioDialogInputShape,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
                     Text(
@@ -895,82 +890,135 @@ internal fun DictionaryPopupCard(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onSpeak, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = "Pronounce word", tint = MaterialTheme.colorScheme.primary)
-                }
-                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Dismiss dictionary", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Text(
-                "$languageLabel: ${lookup.translatedMeaning}",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                "English: ${lookup.englishMeaning}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = onReadAloudFromWord,
-                    shape = CircleShape,
-                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.outline),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("dictionary_read_aloud_from_word_button")
+                IconButton(
+                    onClick = onSpeak,
+                    modifier = Modifier.size(34.dp).testTag("dictionary_speak_word_button")
                 ) {
-                    Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Read aloud", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(Modifier.weight(1f))
-                if (lookup.isLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else if (!lookup.isSavedInVocabulary) {
-                    Button(
-                        onClick = onSaveWord,
-                        shape = CircleShape,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("save_word_to_vocabulary_button")
-                    ) {
-                        Icon(Icons.Default.BookmarkAdd, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Save", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Check,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            "Saved",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                    Icon(
+                        Icons.Default.VolumeUp,
+                        contentDescription = "Pronounce word",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
                 IconButton(
                     onClick = onOpenVocabulary,
-                    modifier = Modifier.size(36.dp).testTag("open_vocabulary_from_popup_button")
+                    modifier = Modifier.size(34.dp).testTag("open_vocabulary_from_popup_button")
                 ) {
-                    Icon(Icons.Default.Abc, contentDescription = "Open Vocabulary", tint = MaterialTheme.colorScheme.onSurface)
+                    Icon(
+                        Icons.Default.Abc,
+                        contentDescription = "Open Vocabulary",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (lookup.isLoading) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Looking up meaning…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    if (lookup.translatedMeaning.isNotBlank() && lookup.translatedMeaning != "—") {
+                        Surface(
+                            shape = FolioDialogInputShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = languageLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = lookup.translatedMeaning,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                    if (lookup.englishMeaning.isNotBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "English",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = lookup.englishMeaning,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    if (lookup.exampleSentence.isNotBlank()) {
+                        Text(
+                            text = "“${lookup.exampleSentence}”",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    // Secondary quick action: start Read Aloud from this exact word
+                    OutlinedButton(
+                        onClick = onReadAloudFromWord,
+                        shape = FolioDialogInputShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dictionary_read_aloud_from_word_button")
+                    ) {
+                        Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Read aloud from here", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!lookup.isLoading && !lookup.isSavedInVocabulary) {
+                FolioDialogConfirmButton(
+                    text = "Save",
+                    onClick = onSaveWord,
+                    modifier = Modifier.testTag("save_word_to_vocabulary_button")
+                )
+            } else {
+                FolioDialogConfirmButton(
+                    text = if (lookup.isSavedInVocabulary) "Saved" else "OK",
+                    enabled = !lookup.isLoading,
+                    onClick = onDismiss
+                )
+            }
+        },
+        dismissButton = {
+            FolioDialogCancelButton(
+                text = "Close",
+                onClick = onDismiss
+            )
         }
-    }
+    )
 }

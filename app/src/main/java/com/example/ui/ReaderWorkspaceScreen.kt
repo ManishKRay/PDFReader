@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -2009,7 +2010,7 @@ fun ReaderWorkspaceScreen(
                 )
             }
 
-            // Clean Tap-to-Meaning Dictionary Floating Card (with navigationBarsPadding so buttons always work in Full Screen!)
+            // Unified Tap-to-Meaning Dictionary Dialog (matches FolioAlertDialog across all screens)
             if (wordLookup != null) {
                 DictionaryPopupCard(
                     lookup = wordLookup,
@@ -2027,11 +2028,7 @@ fun ReaderWorkspaceScreen(
                         onDismissWordLookup()
                         onOpenVocabularyTab()
                     },
-                    onDismiss = onDismissWordLookup,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(14.dp)
+                    onDismiss = onDismissWordLookup
                 )
             }
             }
@@ -2822,15 +2819,15 @@ fun ReaderWorkspaceScreen(
     }
 
     if (showTocBookmarksSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showTocBookmarksSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 0.dp
+        FolioModalDialog(
+            onDismissRequest = { showTocBookmarksSheet = false }
         ) {
             val tocItems = remember(activeDoc.tocJson) { parseTocJson(activeDoc.tocJson) }
             LazyColumn(
-                contentPadding = PaddingValues(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp),
+                contentPadding = PaddingValues(18.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item { Text("Table of Contents", style = MaterialTheme.typography.titleLarge) }
@@ -2884,13 +2881,10 @@ fun ReaderWorkspaceScreen(
     }
 
     if (showAnnotationsDrawer) {
-        ModalBottomSheet(
-            onDismissRequest = { showAnnotationsDrawer = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 0.dp
+        FolioModalDialog(
+            onDismissRequest = { showAnnotationsDrawer = false }
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("Comment List (${annotations.size})", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     OutlinedButton(onClick = { onExportHighlights(); showAnnotationsDrawer = false }) {
