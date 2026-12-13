@@ -2,9 +2,13 @@ package com.example.ui
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +21,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -40,6 +49,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FormatLineSpacing
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.Headphones
@@ -73,6 +83,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +93,7 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,7 +104,9 @@ import com.example.data.PdfColorFilterMode
 import com.example.data.SupportedLanguage
 import com.example.ui.theme.LiterataFontFamily
 import com.example.viewmodel.ReaderUiState
+import com.example.viewmodel.ReflowParagraphBlock
 import com.example.viewmodel.WordLookupState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -180,6 +194,9 @@ internal fun WholeViewTranslatedReader(
     fontSizeSp: Int,
     colorFilterMode: PdfColorFilterMode,
     nightWarmth: Float,
+    isAutoScrolling: Boolean = false,
+    autoScrollSpeed: Float = 1.0f,
+    onStopAutoScroll: () -> Unit = {},
     onSelectLanguage: (SupportedLanguage) -> Unit,
     onEnsurePageTranslated: (Int) -> Unit,
     onCloseTranslatedView: () -> Unit,
@@ -191,7 +208,7 @@ internal fun WholeViewTranslatedReader(
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = activeDoc.currentPage.coerceAtLeast(0))
 
     LaunchedEffect(activeDoc.id, activeDoc.currentPage) {
-        if (listState.firstVisibleItemIndex != activeDoc.currentPage && activeDoc.currentPage in 0 until activeDoc.pageCount) {
+        if (listState.firstVisibleItemIndex != activeDoc.currentPage && activeDoc.currentPage in 0 until activeDoc.pageCount && !isAutoScrolling) {
             listState.animateScrollToItem(activeDoc.currentPage)
         }
     }
@@ -202,6 +219,36 @@ internal fun WholeViewTranslatedReader(
             .collect { idx ->
                 onVisiblePageChanged(idx)
             }
+    }
+
+    val latestTranslatedSpeed by androidx.compose.runtime.rememberUpdatedState(autoScrollSpeed)
+    val latestTranslatedStop by androidx.compose.runtime.rememberUpdatedState(onStopAutoScroll)
+    LaunchedEffect(isAutoScrolling, activeDoc.id) {
+        if (!isAutoScrolling) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        var endReachedFrames = 0
+        while (true) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) 0.016f
+            else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            lastFrameNanos = frameNanos
+            if (listState.isScrollInProgress) {
+                endReachedFrames = 0
+                continue
+            }
+            val speed = latestTranslatedSpeed.coerceIn(0.4f, 3.0f)
+            val deltaPx = (115f * speed * dtSec).coerceAtLeast(0.6f)
+            val consumed = runCatching { listState.scrollBy(deltaPx) }.getOrDefault(0f)
+            if (consumed < 0.1f && !listState.canScrollForward) {
+                endReachedFrames++
+                if (endReachedFrames >= 60) {
+                    latestTranslatedStop()
+                    break
+                }
+            } else {
+                endReachedFrames = 0
+            }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -853,7 +900,6 @@ internal fun DictionaryPopupCard(
     lookup: WordLookupState,
     languageLabel: String,
     onSpeak: () -> Unit,
-    onReadAloudFromWord: () -> Unit,
     onSaveWord: () -> Unit,
     onOpenVocabulary: () -> Unit,
     onDismiss: () -> Unit,
@@ -958,19 +1004,6 @@ internal fun DictionaryPopupCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                IconButton(
-                    onClick = onReadAloudFromWord,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("dictionary_read_aloud_from_word_button")
-                ) {
-                    Icon(
-                        Icons.Default.Headphones,
-                        contentDescription = "Read aloud",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
                 Spacer(Modifier.weight(1f))
                 if (lookup.isLoading) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -1018,3 +1051,504 @@ internal fun DictionaryPopupCard(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+internal fun LiquidReflowReader(
+    activeDoc: DocumentEntity,
+    readerState: ReaderUiState,
+    fontSizeSp: Int,
+    lineSpacing: Float,
+    useSerif: Boolean,
+    colorFilterMode: PdfColorFilterMode,
+    nightWarmth: Float,
+    isFullScreen: Boolean,
+    isAutoScrolling: Boolean,
+    autoScrollSpeed: Float,
+    onStopAutoScroll: () -> Unit = {},
+    searchQuery: String = "",
+    activeReadingPageIndex: Int? = null,
+    activeSpokenWord: String = "",
+    tapVocabEnabled: Boolean = true,
+    hasActiveWordLookup: Boolean = false,
+    onDismissWordLookup: () -> Unit = {},
+    onDoubleTapFullScreen: () -> Unit = {},
+    onLongPressMenu: () -> Unit = {},
+    onSetFontSize: (Int) -> Unit,
+    onSetLineSpacing: (Float) -> Unit,
+    onSetUseSerif: (Boolean) -> Unit,
+    onSelectColorFilter: (PdfColorFilterMode) -> Unit,
+    onEnsurePageReflow: (Int) -> Unit,
+    onVisiblePageChanged: (Int) -> Unit,
+    onWordTap: (String) -> Unit,
+    onExitReflow: () -> Unit
+) {
+    val pageCount = activeDoc.pageCount.coerceAtLeast(1)
+    val initialPage = activeDoc.currentPage.coerceIn(0, pageCount - 1)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialPage)
+
+    LaunchedEffect(activeDoc.id, activeDoc.currentPage) {
+        val target = activeDoc.currentPage.coerceIn(0, pageCount - 1)
+        if (!isAutoScrolling && listState.firstVisibleItemIndex != target && !listState.isScrollInProgress) {
+            listState.scrollToItem(target)
+        }
+    }
+
+    LaunchedEffect(listState, activeDoc.id) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { idx ->
+                onVisiblePageChanged(idx)
+                onEnsurePageReflow(idx)
+                if (idx + 1 < pageCount) onEnsurePageReflow(idx + 1)
+            }
+    }
+
+    val latestAutoScrollSpeed by androidx.compose.runtime.rememberUpdatedState(autoScrollSpeed)
+    val latestStopAutoScroll by androidx.compose.runtime.rememberUpdatedState(onStopAutoScroll)
+    LaunchedEffect(isAutoScrolling, activeDoc.id, isFullScreen) {
+        if (!isAutoScrolling) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        var endReachedFrames = 0
+        while (true) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) 0.016f
+            else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            lastFrameNanos = frameNanos
+            if (listState.isScrollInProgress) {
+                endReachedFrames = 0
+                continue
+            }
+            val speed = latestAutoScrollSpeed.coerceIn(0.4f, 3.0f)
+            val deltaPx = (115f * speed * dtSec).coerceAtLeast(0.6f)
+            val consumed = runCatching { listState.scrollBy(deltaPx) }.getOrDefault(0f)
+            if (consumed < 0.1f && !listState.canScrollForward) {
+                endReachedFrames++
+                if (endReachedFrames >= 60) {
+                    latestStopAutoScroll()
+                    break
+                }
+            } else {
+                endReachedFrames = 0
+            }
+        }
+    }
+
+    val reflowBg = when (colorFilterMode) {
+        PdfColorFilterMode.AMOLED_NIGHT -> Color.Black
+        PdfColorFilterMode.SEPIA -> sepiaPaperColor(nightWarmth)
+        PdfColorFilterMode.NONE -> MaterialTheme.colorScheme.surface
+    }
+    val reflowInk = when (colorFilterMode) {
+        PdfColorFilterMode.AMOLED_NIGHT -> kindleAmoledTextColor(nightWarmth)
+        PdfColorFilterMode.SEPIA -> sepiaInkColor()
+        PdfColorFilterMode.NONE -> MaterialTheme.colorScheme.onSurface
+    }
+    val subtleInk = when (colorFilterMode) {
+        PdfColorFilterMode.AMOLED_NIGHT -> reflowInk.copy(alpha = 0.6f)
+        PdfColorFilterMode.SEPIA -> Color(0xFF6B5A42)
+        PdfColorFilterMode.NONE -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val dividerCol = when (colorFilterMode) {
+        PdfColorFilterMode.AMOLED_NIGHT -> Color(0xFF1F1D1A)
+        PdfColorFilterMode.SEPIA -> Color(0xFFD5C3A1)
+        PdfColorFilterMode.NONE -> MaterialTheme.colorScheme.outlineVariant
+    }
+    val bodyFontFamily = if (useSerif) LiterataFontFamily else FontFamily.SansSerif
+    val spacingStops = listOf(1.35f, 1.55f, 1.85f)
+    val nextSpacing = when {
+        lineSpacing < 1.45f -> 1.55f
+        lineSpacing < 1.70f -> 1.85f
+        else -> 1.35f
+    }
+    val spacingLabel = when {
+        lineSpacing < 1.45f -> "Tight"
+        lineSpacing < 1.70f -> "Normal"
+        else -> "Airy"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(reflowBg)
+            .then(if (isFullScreen) Modifier.statusBarsPadding() else Modifier)
+            .testTag("liquid_reflow_reader")
+    ) {
+        if (!isFullScreen) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                tonalElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    LazyRow(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        // Font size stepper (A- / size / A+)
+                        item {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = fontSizeSp > 13) {
+                                                onSetFontSize((fontSizeSp - 2).coerceAtLeast(13))
+                                            }
+                                            .testTag("reflow_font_decrease")
+                                    ) {
+                                        Text(
+                                            text = "A-",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (fontSizeSp > 13) MaterialTheme.colorScheme.onSurface
+                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                        )
+                                    }
+                                    Text(
+                                        text = "${fontSizeSp}sp",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    )
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = fontSizeSp < 30) {
+                                                onSetFontSize((fontSizeSp + 2).coerceAtMost(30))
+                                            }
+                                            .testTag("reflow_font_increase")
+                                    ) {
+                                        Text(
+                                            text = "A+",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (fontSizeSp < 30) MaterialTheme.colorScheme.onSurface
+                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Serif / Sans toggle
+                        item {
+                            Surface(
+                                onClick = { onSetUseSerif(!useSerif) },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.testTag("reflow_font_family_toggle")
+                            ) {
+                                Text(
+                                    text = if (useSerif) "Serif" else "Sans",
+                                    fontFamily = bodyFontFamily,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+
+                        // Line spacing cycle
+                        item {
+                            Surface(
+                                onClick = { onSetLineSpacing(nextSpacing) },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.testTag("reflow_spacing_toggle")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.FormatLineSpacing,
+                                        contentDescription = "Line spacing",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = spacingLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        // Quick Paper Theme Dots (Original / Warm Sepia / AMOLED Night)
+                        item {
+                            val nextFilter = when (colorFilterMode) {
+                                PdfColorFilterMode.NONE -> PdfColorFilterMode.SEPIA
+                                PdfColorFilterMode.SEPIA -> PdfColorFilterMode.AMOLED_NIGHT
+                                PdfColorFilterMode.AMOLED_NIGHT -> PdfColorFilterMode.NONE
+                            }
+                            val dotColor = when (colorFilterMode) {
+                                PdfColorFilterMode.NONE -> Color(0xFFFFFFFF)
+                                PdfColorFilterMode.SEPIA -> Color(0xFFF4ECD8)
+                                PdfColorFilterMode.AMOLED_NIGHT -> Color(0xFF000000)
+                            }
+                            Surface(
+                                onClick = { onSelectColorFilter(nextFilter) },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.testTag("reflow_paper_theme_toggle")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = dotColor,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.size(13.dp)
+                                    ) {}
+                                    Text(
+                                        text = when (colorFilterMode) {
+                                            PdfColorFilterMode.NONE -> "Light"
+                                            PdfColorFilterMode.SEPIA -> "Warm"
+                                            PdfColorFilterMode.AMOLED_NIGHT -> "Night"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        // Exit Liquid Mode back to PDF view
+                        item {
+                            Surface(
+                                onClick = onExitReflow,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                modifier = Modifier.testTag("reflow_exit_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.PictureAsPdf,
+                                        contentDescription = "Original PDF",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "PDF",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(
+                horizontal = if (isFullScreen) 18.dp else 20.dp,
+                vertical = if (isFullScreen) 16.dp else 18.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .pointerInput(hasActiveWordLookup, isFullScreen) {
+                    detectTapGestures(
+                        onTap = {
+                            if (hasActiveWordLookup) {
+                                onDismissWordLookup()
+                            }
+                        },
+                        onDoubleTap = { onDoubleTapFullScreen() },
+                        onLongPress = { onLongPressMenu() }
+                    )
+                }
+        ) {
+            items(count = pageCount, key = { "reflow_${activeDoc.id}_$it" }) { pageIdx ->
+                LaunchedEffect(activeDoc.id, pageIdx) {
+                    onEnsurePageReflow(pageIdx)
+                }
+
+                val blocks: List<ReflowParagraphBlock>? = readerState.reflowPages[pageIdx]
+                val isExtracting = pageIdx in readerState.reflowExtractingPages
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 680.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "PAGE ${pageIdx + 1} OF $pageCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = subtleInk,
+                            letterSpacing = 0.8.sp
+                        )
+                        HorizontalDivider(
+                            color = dividerCol,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    when {
+                        blocks == null || (blocks.isEmpty() && isExtracting) -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(vertical = 22.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Reflowing page ${pageIdx + 1}…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = subtleInk
+                                )
+                            }
+                        }
+
+                        blocks.isEmpty() -> {
+                            Surface(
+                                shape = FolioDialogShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, dividerCol),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(16.dp)
+                                ) {
+                                    Text(
+                                        text = "Page ${pageIdx + 1} appears to be an image or diagram with no reflowable text.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = subtleInk
+                                    )
+                                    TextButton(
+                                        onClick = onExitReflow,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Switch to Original PDF Page")
+                                    }
+                                }
+                            }
+                        }
+
+                        else -> {
+                            blocks.forEach { block ->
+                                val words = remember(block.text) {
+                                    block.text.split(Regex("\\s+")).filter { it.isNotBlank() }
+                                }
+                                val effectiveSize = if (block.isHeading) {
+                                    (fontSizeSp + 4).coerceAtMost(34)
+                                } else {
+                                    fontSizeSp
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = if (block.isHeading) 6.dp else 0.dp)
+                                ) {
+                                    val cleanQuery = searchQuery.trim().lowercase()
+                                    val cleanSpoken = activeSpokenWord.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
+                                    words.forEach { token ->
+                                        val cleanToken = token.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
+                                        val isSpokenMatch = activeReadingPageIndex == pageIdx &&
+                                            cleanSpoken.isNotEmpty() &&
+                                            cleanToken == cleanSpoken
+                                        val isSearchMatch = cleanQuery.isNotEmpty() &&
+                                            (token.lowercase().contains(cleanQuery) ||
+                                                (cleanToken.isNotEmpty() && cleanToken.contains(cleanQuery.replace(Regex("[^\\p{L}\\p{N}]"), ""))))
+                                        val wordBg = when {
+                                            isSpokenMatch -> Color(0x8838BDF8)
+                                            isSearchMatch -> Color(0x88FACC15)
+                                            else -> Color.Transparent
+                                        }
+                                        Text(
+                                            text = token,
+                                            fontFamily = bodyFontFamily,
+                                            fontWeight = if (block.isHeading || isSpokenMatch) FontWeight.Bold else FontWeight.Normal,
+                                            fontSize = effectiveSize.sp,
+                                            lineHeight = (effectiveSize * lineSpacing).sp,
+                                            color = reflowInk,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(wordBg)
+                                                .combinedClickable(
+                                                    onClick = {
+                                                        if (hasActiveWordLookup) {
+                                                            onDismissWordLookup()
+                                                        } else if (tapVocabEnabled) {
+                                                            onWordTap(token)
+                                                        }
+                                                    },
+                                                    onDoubleClick = { onDoubleTapFullScreen() },
+                                                    onLongClick = {
+                                                        if (isFullScreen) {
+                                                            onLongPressMenu()
+                                                        } else {
+                                                            onWordTap(token)
+                                                        }
+                                                    }
+                                                )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "reflow_bottom_spacer") {
+                Spacer(
+                    Modifier
+                        .height(72.dp)
+                        .navigationBarsPadding()
+                )
+            }
+        }
+    }
+}
+

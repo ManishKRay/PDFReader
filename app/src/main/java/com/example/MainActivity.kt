@@ -193,6 +193,7 @@ private fun FolioAppShell(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val libraryFilter by viewModel.libraryFilter.collectAsStateWithLifecycle()
     val selectedFolder by viewModel.selectedFolder.collectAsStateWithLifecycle()
+    val activeFolderTab by viewModel.activeFolderTab.collectAsStateWithLifecycle()
     val multiSelectIds by viewModel.multiSelectIds.collectAsStateWithLifecycle()
     val readerState by viewModel.readerState.collectAsStateWithLifecycle()
     val annotations by viewModel.activeAnnotations.collectAsStateWithLifecycle()
@@ -248,10 +249,13 @@ private fun FolioAppShell(
         }
     }
 
-    // Zero-Permission Storage Access Framework folder tree picker
+    // Zero-Permission Storage Access Framework folder tree picker (supports adding folder or adding as top tab)
+    var pendingAddAsFolderTab by remember { mutableStateOf(false) }
     val folderTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
+        val asTab = pendingAddAsFolderTab
+        pendingAddAsFolderTab = false
         treeUri?.let { uri ->
             try {
                 context.contentResolver.takePersistableUriPermission(
@@ -260,7 +264,7 @@ private fun FolioAppShell(
                 )
             } catch (_: Exception) {
             }
-            viewModel.importFolderFromTreeUri(uri)
+            viewModel.importFolderFromTreeUri(uri, addAsTab = asTab)
         }
     }
 
@@ -426,37 +430,41 @@ private fun FolioAppShell(
 
     val authorizeSpecificGoogleAccount: (String, Boolean) -> Unit = { email, silentOnly ->
         val cleanEmail = email.trim()
-        val androidAcct = android.accounts.Account(cleanEmail, "com.google")
+        val androidAcct = if (cleanEmail.isNotBlank()) android.accounts.Account(cleanEmail, "com.google") else null
         val fallbackDirectToken: () -> Unit = {
             if (!silentOnly) {
-                val known = settings.linkedGoogleAccounts.firstOrNull {
-                    it.email.equals(cleanEmail, ignoreCase = true)
-                }
-                pendingLegacyDriveAccount = androidAcct
-                pendingLegacyDisplayName = known?.displayName.orEmpty()
-                pendingLegacyPhotoUrl = known?.photoUrl.orEmpty()
-                activity.lifecycleScope.launch {
-                    val tokenRes = withContext(Dispatchers.IO) {
-                        runCatching {
-                            GoogleAuthUtil.getToken(activity, androidAcct, "oauth2:${GoogleDriveEngine.DRIVE_SCOPE}")
-                        }
+                if (androidAcct == null) {
+                    launchLegacyGoogleDriveSignIn(true)
+                } else {
+                    val known = settings.linkedGoogleAccounts.firstOrNull {
+                        it.email.equals(cleanEmail, ignoreCase = true)
                     }
-                    tokenRes.onSuccess { token ->
-                        if (token.isNotBlank()) {
-                            viewModel.onDriveAccessTokenAcquired(
-                                accessToken = token,
-                                accountEmail = cleanEmail,
-                                displayName = known?.displayName.orEmpty(),
-                                photoUrl = known?.photoUrl.orEmpty()
-                            )
-                        } else {
-                            launchLegacyGoogleDriveSignIn(true)
+                    pendingLegacyDriveAccount = androidAcct
+                    pendingLegacyDisplayName = known?.displayName.orEmpty()
+                    pendingLegacyPhotoUrl = known?.photoUrl.orEmpty()
+                    activity.lifecycleScope.launch {
+                        val tokenRes = withContext(Dispatchers.IO) {
+                            runCatching {
+                                GoogleAuthUtil.getToken(activity, androidAcct, "oauth2:${GoogleDriveEngine.DRIVE_SCOPE}")
+                            }
                         }
-                    }.onFailure { err ->
-                        if (err is UserRecoverableAuthException && err.intent != null) {
-                            legacyDriveConsentLauncher.launch(err.intent!!)
-                        } else {
-                            launchLegacyGoogleDriveSignIn(true)
+                        tokenRes.onSuccess { token ->
+                            if (token.isNotBlank()) {
+                                viewModel.onDriveAccessTokenAcquired(
+                                    accessToken = token,
+                                    accountEmail = cleanEmail,
+                                    displayName = known?.displayName.orEmpty(),
+                                    photoUrl = known?.photoUrl.orEmpty()
+                                )
+                            } else {
+                                launchLegacyGoogleDriveSignIn(true)
+                            }
+                        }.onFailure { err ->
+                            if (err is UserRecoverableAuthException && err.intent != null) {
+                                legacyDriveConsentLauncher.launch(err.intent!!)
+                            } else {
+                                launchLegacyGoogleDriveSignIn(true)
+                            }
                         }
                     }
                 }
@@ -465,7 +473,7 @@ private fun FolioAppShell(
 
         val reqBuilder = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(GoogleDriveEngine.DRIVE_SCOPE)))
-        if (cleanEmail.isNotBlank()) {
+        if (androidAcct != null) {
             reqBuilder.setAccount(androidAcct)
         }
         Identity.getAuthorizationClient(activity)
@@ -515,11 +523,9 @@ private fun FolioAppShell(
 
     val launchGoogleDriveAuth: () -> Unit = {
         val activeEmail = settings.activeGoogleAccountEmail
-        if (activeEmail.isNotBlank()) {
-            authorizeSpecificGoogleAccount(activeEmail, false)
-        } else {
-            launchAddGoogleAccount()
-        }
+        // Always try modern Play Services Identity AuthorizationClient first (even with blank email)
+        // and fall back cleanly to GoogleSignIn if needed.
+        authorizeSpecificGoogleAccount(activeEmail, false)
     }
 
     // Silently restore the user's active Google Drive account on launch so Drive PDFs
@@ -771,6 +777,7 @@ private fun FolioAppShell(
                             searchQuery = searchQuery,
                             activeFilter = libraryFilter,
                             selectedFolder = selectedFolder,
+                            activeFolderTab = activeFolderTab,
                             multiSelectIds = multiSelectIds,
                             settings = settings,
                             driveState = driveState,
@@ -778,6 +785,16 @@ private fun FolioAppShell(
                             onSearchChange = viewModel::setSearchQuery,
                             onFilterChange = viewModel::setLibraryFilter,
                             onSelectFolder = viewModel::selectFolder,
+                            onSelectFolderTab = viewModel::selectFolderTab,
+                            onAddFolderTabFromStorage = {
+                                pendingAddAsFolderTab = true
+                                folderTreeLauncher.launch(null)
+                            },
+                            onToggleFolderTab = { folder ->
+                                if (folder in settings.folderTabs) viewModel.removeFolderTab(folder)
+                                else viewModel.addFolderTab(folder)
+                            },
+                            onRemoveFolderTab = viewModel::removeFolderTab,
                             onToggleGridView = viewModel::setGridView,
                             onOpenDocument = openDocumentGuarded,
                             onOpenDocumentInNewWindow = openDocumentInNewWindowGuarded,
@@ -794,7 +811,10 @@ private fun FolioAppShell(
                                 }
                             },
                             onImportPicker = launchDocumentPicker,
-                            onPickDeviceFolder = { folderTreeLauncher.launch(null) },
+                            onPickDeviceFolder = {
+                                pendingAddAsFolderTab = false
+                                folderTreeLauncher.launch(null)
+                            },
                             onConnectGoogleDrive = launchGoogleDriveAuth,
                             onAddGoogleAccount = launchAddGoogleAccount,
                             onSwitchGoogleAccount = switchGoogleAccount,
@@ -813,6 +833,8 @@ private fun FolioAppShell(
                                 driveUploadPickerLauncher.launch(arrayOf("application/pdf"))
                             },
                             onTogglePinFolder = viewModel::togglePinFolder,
+                            onToggleStarFolder = viewModel::toggleStarFolder,
+                            onTogglePinDocument = viewModel::togglePinDocument,
                             onAddFolderHomeShortcut = viewModel::pinFolderToAndroidHomeScreen,
                             onRemoveFolder = viewModel::removeFolder,
                             onResyncDriveFolder = { folder ->
@@ -868,9 +890,14 @@ private fun FolioAppShell(
                             onToggleTapToTurn = viewModel::setTapToTurn,
                             onOpenNewWindow = { (activity as? MainActivity)?.launchNewAppWindow() },
                             onToggleReflow = viewModel::toggleReflowMode,
+                            onEnsurePageReflow = viewModel::ensurePageReflowText,
+                            onSetReflowFontSize = viewModel::setReflowFontSize,
+                            onSetReflowLineSpacing = viewModel::setReflowLineSpacing,
+                            onSetReflowUseSerif = viewModel::setReflowUseSerif,
                             onToggleAutoCrop = viewModel::setAutoCrop,
                             onToggleContrast = viewModel::setContrastBoost,
                             onToggleAutoScroll = viewModel::toggleAutoScroll,
+                            onSetAutoScrollSpeed = viewModel::setAutoScrollSpeed,
                             onOpenAudiobookSheet = {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -922,8 +949,6 @@ private fun FolioAppShell(
                             onAddBookmark = viewModel::addBookmark,
                             onDeleteBookmark = viewModel::deleteBookmark,
                             onExportHighlights = viewModel::exportActiveHighlights,
-                            onExportAs = viewModel::convertAndSharePdf,
-                            onCompressActivePdf = { doc -> viewModel.compressDocument(doc, 72) },
                             onSetPasswordActivePdf = viewModel::lockDocumentWithPassword,
                             onSaveCopy = viewModel::saveCopyOfActiveDocument,
                             onSaveToGoogleDrive = { viewModel.saveActiveDocumentToGoogleDrive(launchGoogleDriveAuth) },
@@ -949,6 +974,9 @@ private fun FolioAppShell(
                             onSpeakWord = { viewModel.audiobookController.speakSingleWord(it) },
                             onSaveSignaturePreset = viewModel::saveSignaturePreset,
                             onOpenSettingsTab = { viewModel.navigateTo(MainDestination.SETTINGS) },
+                            onSearchDocument = viewModel::searchInActiveDocument,
+                            onStepSearchMatch = viewModel::stepDocumentSearchMatch,
+                            onClearDocumentSearch = viewModel::clearDocumentSearch,
                             onBackFromReader = viewModel::navigateBackFromDestination
                         )
 
@@ -983,7 +1011,6 @@ private fun FolioAppShell(
                                 imagesToPdfLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             onOrganizeOrSplit = viewModel::organizeOrSplitDocument,
-                            onCompressPdf = viewModel::compressDocument,
                             onConvertPdf = viewModel::convertAndSharePdf,
                             onLockPassword = viewModel::lockDocumentWithPassword,
                             onUnlockPassword = viewModel::unlockDocumentWithPassword,
@@ -1014,6 +1041,7 @@ private fun FolioAppShell(
                             onSetLanguage = viewModel::setLanguage,
                             onSetAutoAddVocab = viewModel::setAutoAddVocabOnTap,
                             onSetShowTranslateButton = viewModel::setShowTranslateButton,
+                            onSetShowReflowButton = viewModel::setShowReflowButton,
                             onSetShowFullScreenButton = viewModel::setShowFullScreenButton,
                             onSetShowVocabButton = viewModel::setShowVocabButton,
                             onSetShowReadAloudButton = viewModel::setShowReadAloudButton,

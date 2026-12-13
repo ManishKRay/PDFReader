@@ -32,6 +32,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.VocabWordEntity
 import com.example.engine.TranslatedTextBlock
+import com.example.engine.WordBoundingBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +63,8 @@ data class AudiobookState(
     val sentences: List<String> = emptyList(),
     val currentSentenceIndex: Int = 0,
     val activeHighlightBoxes: List<ReadingHighlightBox> = emptyList(),
+    val activeWordHighlightBox: ReadingHighlightBox? = null,
+    val activeSpokenWord: String = "",
     val speechRate: Float = 0.96f,
     val speechPitch: Float = 1.0f,
     val preferStudioHdVoices: Boolean = true,
@@ -88,9 +91,21 @@ class AudiobookController(private val context: Context) {
     private var tts: TextToSpeech? = null
     private var voicesByName: Map<String, Voice> = emptyMap()
     private var allDeviceVoices: List<Voice> = emptyList()
+    private data class SentenceWordMapping(
+        val startChar: Int,
+        val endChar: Int,
+        val word: String,
+        val box: ReadingHighlightBox?
+    )
+
     private var sleepJob: Job? = null
+    private var wordFallbackJob: Job? = null
     private var onPageFinishedCallback: (() -> Unit)? = null
     private var currentPageLineBlocks: List<TranslatedTextBlock> = emptyList()
+    private var currentPageWordBoxes: List<WordBoundingBox> = emptyList()
+    private var currentSentenceWordMappings: List<SentenceWordMapping> = emptyList()
+    private var activeUtteranceId: String = ""
+    private var receivedRangeStartForUtterance = false
     private var triedDefaultEngineFallback = false
     private var retriedLocalForUtteranceId: String? = null
     private var currentCoverArtwork: Bitmap? = null
@@ -141,6 +156,16 @@ class AudiobookController(private val context: Context) {
         refreshVoicesInternal(engineTag)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
+
+            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                if (utteranceId.isNullOrBlank() || !utteranceId.startsWith("sent_")) return
+                scope.launch {
+                    if (utteranceId != activeUtteranceId) return@launch
+                    receivedRangeStartForUtterance = true
+                    wordFallbackJob?.cancel()
+                    applySpokenWordRange(start, end)
+                }
+            }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
@@ -250,15 +275,21 @@ class AudiobookController(private val context: Context) {
         docId: Long? = null,
         pageIndex: Int? = null,
         pageLineBlocks: List<TranslatedTextBlock> = emptyList(),
+        pageWordBoxes: List<WordBoundingBox> = emptyList(),
         coverBitmap: Bitmap? = null,
         onPageFinished: () -> Unit
     ) {
+        wordFallbackJob?.cancel()
         onPageFinishedCallback = onPageFinished
         currentPageLineBlocks = pageLineBlocks
+        currentPageWordBoxes = pageWordBoxes
         currentCoverArtwork = prepareNotificationArtwork(coverBitmap)
         val sentences = cleanPdfTextForAudio(rawText, smartClean)
         if (sentences.isEmpty()) return
-        val firstHighlights = computeHighlightsForSentence(sentences.first(), 0, sentences.size)
+        val firstSentence = sentences.first()
+        val firstHighlights = computeHighlightsForSentence(firstSentence, 0, sentences.size)
+        currentSentenceWordMappings = buildSentenceWordMappings(firstSentence, firstHighlights)
+        val firstWord = currentSentenceWordMappings.firstOrNull()
         _state.update {
             it.copy(
                 isVocabRevisionMode = false,
@@ -268,6 +299,8 @@ class AudiobookController(private val context: Context) {
                 sentences = sentences,
                 currentSentenceIndex = 0,
                 activeHighlightBoxes = firstHighlights,
+                activeWordHighlightBox = firstWord?.box,
+                activeSpokenWord = firstWord?.word.orEmpty(),
                 speechRate = rate,
                 isPlaying = true,
                 previewingVoiceModuleId = null
@@ -283,7 +316,13 @@ class AudiobookController(private val context: Context) {
             currentPageLineBlocks = blocks
             val sentence = cur.sentences.getOrNull(cur.currentSentenceIndex).orEmpty()
             val boxes = computeHighlightsForSentence(sentence, cur.currentSentenceIndex, cur.sentences.size)
-            _state.update { it.copy(activeHighlightBoxes = boxes) }
+            currentSentenceWordMappings = buildSentenceWordMappings(sentence, boxes)
+            _state.update {
+                it.copy(
+                    activeHighlightBoxes = boxes,
+                    activeWordHighlightBox = currentSentenceWordMappings.firstOrNull()?.box ?: it.activeWordHighlightBox
+                )
+            }
         }
     }
 
@@ -316,6 +355,7 @@ class AudiobookController(private val context: Context) {
     fun pausePlayback() {
         val current = _state.value
         if (current.sentences.isEmpty() || !current.isPlaying) return
+        wordFallbackJob?.cancel()
         tts?.stop()
         _state.update { it.copy(isPlaying = false) }
         pushMediaNotificationUpdate()
@@ -342,13 +382,19 @@ class AudiobookController(private val context: Context) {
     fun jumpToSentence(index: Int, autoPlay: Boolean = true) {
         val s = _state.value
         if (s.sentences.isEmpty()) return
+        wordFallbackJob?.cancel()
         val clamped = index.coerceIn(0, s.sentences.lastIndex)
-        val highlights = computeHighlightsForSentence(s.sentences[clamped], clamped, s.sentences.size)
+        val sentence = s.sentences[clamped]
+        val highlights = computeHighlightsForSentence(sentence, clamped, s.sentences.size)
+        currentSentenceWordMappings = buildSentenceWordMappings(sentence, highlights)
+        val firstWord = currentSentenceWordMappings.firstOrNull()
         val shouldPlay = autoPlay || s.isPlaying
         _state.update {
             it.copy(
                 currentSentenceIndex = clamped,
                 activeHighlightBoxes = highlights,
+                activeWordHighlightBox = firstWord?.box,
+                activeSpokenWord = firstWord?.word.orEmpty(),
                 isPlaying = shouldPlay
             )
         }
@@ -595,7 +641,12 @@ class AudiobookController(private val context: Context) {
     fun stop() {
         tts?.stop()
         sleepJob?.cancel()
+        wordFallbackJob?.cancel()
+        activeUtteranceId = ""
+        receivedRangeStartForUtterance = false
         currentPageLineBlocks = emptyList()
+        currentPageWordBoxes = emptyList()
+        currentSentenceWordMappings = emptyList()
         currentCoverArtwork = null
         AudiobookPlaybackService.currentArtwork = null
         _state.update {
@@ -604,6 +655,8 @@ class AudiobookController(private val context: Context) {
                 previewingVoiceModuleId = null,
                 sleepTimerRemainingSec = 0,
                 activeHighlightBoxes = emptyList(),
+                activeWordHighlightBox = null,
+                activeSpokenWord = "",
                 sentences = emptyList(),
                 readingDocId = null,
                 readingPageIndex = null
@@ -615,13 +668,19 @@ class AudiobookController(private val context: Context) {
     private fun handleSentenceFinished() {
         val cur = _state.value
         if (!cur.isPlaying) return
+        wordFallbackJob?.cancel()
         if (cur.currentSentenceIndex + 1 < cur.sentences.size) {
             val nextIdx = cur.currentSentenceIndex + 1
-            val nextHighlights = computeHighlightsForSentence(cur.sentences[nextIdx], nextIdx, cur.sentences.size)
+            val nextSentence = cur.sentences[nextIdx]
+            val nextHighlights = computeHighlightsForSentence(nextSentence, nextIdx, cur.sentences.size)
+            currentSentenceWordMappings = buildSentenceWordMappings(nextSentence, nextHighlights)
+            val firstWord = currentSentenceWordMappings.firstOrNull()
             _state.update {
                 it.copy(
                     currentSentenceIndex = nextIdx,
-                    activeHighlightBoxes = nextHighlights
+                    activeHighlightBoxes = nextHighlights,
+                    activeWordHighlightBox = firstWord?.box,
+                    activeSpokenWord = firstWord?.word.orEmpty()
                 )
             }
             pushMediaNotificationUpdate()
@@ -653,13 +712,161 @@ class AudiobookController(private val context: Context) {
         engine.setPitch(cur.speechPitch)
 
         val uttId = "sent_${cur.currentSentenceIndex}_${System.currentTimeMillis()}"
+        activeUtteranceId = uttId
+        receivedRangeStartForUtterance = false
+        wordFallbackJob?.cancel()
+
+        if (currentSentenceWordMappings.isEmpty()) {
+            currentSentenceWordMappings = buildSentenceWordMappings(sentence, cur.activeHighlightBoxes)
+        }
+
         if (addLeadingBreath) {
             engine.playSilentUtterance(NATURAL_BREATH_MS, TextToSpeech.QUEUE_FLUSH, "breath_${cur.currentSentenceIndex}")
             engine.speak(sentence, TextToSpeech.QUEUE_ADD, null, uttId)
         } else {
             engine.speak(sentence, TextToSpeech.QUEUE_FLUSH, null, uttId)
         }
+
+        // Smooth word-level fallback ONLY if the selected TTS voice does not emit onRangeStart callbacks
+        val mappingsSnapshot = currentSentenceWordMappings
+        if (mappingsSnapshot.size > 1) {
+            val rateSnapshot = cur.speechRate.coerceIn(0.5f, 3.0f)
+            val initialDelay = if (addLeadingBreath) NATURAL_BREATH_MS + 260L else 260L
+            wordFallbackJob = scope.launch {
+                delay(initialDelay)
+                if (receivedRangeStartForUtterance || activeUtteranceId != uttId) return@launch
+                for (i in 1 until mappingsSnapshot.size) {
+                    val prevWord = mappingsSnapshot[i - 1].word
+                    val baseMs = (210f + prevWord.length * 36f) / rateSnapshot
+                    delay(baseMs.toLong().coerceIn(130L, 900L))
+                    if (receivedRangeStartForUtterance || activeUtteranceId != uttId || !_state.value.isPlaying) {
+                        return@launch
+                    }
+                    val target = mappingsSnapshot[i]
+                    _state.update {
+                        it.copy(
+                            activeWordHighlightBox = target.box ?: it.activeWordHighlightBox,
+                            activeSpokenWord = target.word
+                        )
+                    }
+                }
+            }
+        }
     }
+
+    private fun applySpokenWordRange(start: Int, end: Int) {
+        val mappings = currentSentenceWordMappings
+        if (mappings.isEmpty()) return
+        val exact = mappings.firstOrNull { start >= it.startChar && start < it.endChar }
+            ?: mappings.firstOrNull { end > it.startChar && start <= it.endChar }
+            ?: mappings.minByOrNull { kotlin.math.abs(it.startChar - start) }
+            ?: return
+        _state.update {
+            it.copy(
+                activeWordHighlightBox = exact.box ?: it.activeWordHighlightBox,
+                activeSpokenWord = exact.word
+            )
+        }
+    }
+
+    private fun buildSentenceWordMappings(
+        sentence: String,
+        sentenceHighlightBoxes: List<ReadingHighlightBox>
+    ): List<SentenceWordMapping> {
+        if (sentence.isBlank()) return emptyList()
+        val tokenMatches = Regex("\\S+").findAll(sentence).toList()
+        if (tokenMatches.isEmpty()) return emptyList()
+
+        // Narrow candidate OCR word boxes to those vertically overlapping the active sentence's lines
+        val candidates = if (currentPageWordBoxes.isNotEmpty()) {
+            val inSentenceLines = if (sentenceHighlightBoxes.isNotEmpty()) {
+                currentPageWordBoxes.filter { wb ->
+                    val wy = (wb.topNorm + wb.bottomNorm) * 0.5f
+                    sentenceHighlightBoxes.any { sb ->
+                        wy >= sb.topNorm - 0.025f && wy <= sb.bottomNorm + 0.025f
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            val pool = if (inSentenceLines.isNotEmpty()) inSentenceLines else currentPageWordBoxes
+            pool.sortedWith(
+                compareBy<WordBoundingBox>(
+                    { ((it.topNorm + it.bottomNorm) * 0.5f * 45f).toInt() },
+                    { it.leftNorm }
+                )
+            )
+        } else {
+            emptyList()
+        }
+
+        val cleanCandidates = candidates.map { cleanWordToken(it.word) }
+        var cursor = 0
+        val totalChars = sentence.length.coerceAtLeast(1).toFloat()
+
+        return tokenMatches.map { match ->
+            val rawWord = match.value
+            val clean = cleanWordToken(rawWord)
+            var matchedBox: ReadingHighlightBox? = null
+
+            if (clean.isNotEmpty() && candidates.isNotEmpty()) {
+                val windowEnd = (cursor + 12).coerceAtMost(candidates.size)
+                var hitIdx = -1
+                for (i in cursor until windowEnd) {
+                    val cand = cleanCandidates[i]
+                    if (cand == clean || (clean.length >= 3 && (cand.contains(clean) || clean.contains(cand)))) {
+                        hitIdx = i
+                        break
+                    }
+                }
+                if (hitIdx < 0) {
+                    // Broader scan across candidate pool in case OCR split/reordered a line
+                    for (i in candidates.indices) {
+                        val cand = cleanCandidates[i]
+                        if (cand == clean) {
+                            hitIdx = i
+                            break
+                        }
+                    }
+                }
+                if (hitIdx >= 0) {
+                    val wb = candidates[hitIdx]
+                    matchedBox = ReadingHighlightBox(wb.leftNorm, wb.topNorm, wb.rightNorm, wb.bottomNorm)
+                    if (hitIdx >= cursor) {
+                        cursor = (hitIdx + 1).coerceAtMost(candidates.size)
+                    }
+                }
+            }
+
+            if (matchedBox == null && sentenceHighlightBoxes.isNotEmpty()) {
+                // Smooth proportional fallback along the active sentence line so the active word box never disappears
+                val fracStart = (match.range.first.toFloat() / totalChars).coerceIn(0f, 0.95f)
+                val fracEnd = ((match.range.last + 1).toFloat() / totalChars).coerceIn(fracStart + 0.03f, 1f)
+                val lineIdx = (fracStart * sentenceHighlightBoxes.size).toInt()
+                    .coerceIn(0, sentenceHighlightBoxes.lastIndex)
+                val line = sentenceHighlightBoxes[lineIdx]
+                val lineFracStart = (fracStart * sentenceHighlightBoxes.size - lineIdx).coerceIn(0f, 0.92f)
+                val lineFracEnd = (fracEnd * sentenceHighlightBoxes.size - lineIdx).coerceIn(lineFracStart + 0.05f, 1f)
+                val spanW = (line.rightNorm - line.leftNorm).coerceAtLeast(0.05f)
+                matchedBox = ReadingHighlightBox(
+                    leftNorm = (line.leftNorm + spanW * lineFracStart).coerceIn(0f, 0.96f),
+                    topNorm = line.topNorm,
+                    rightNorm = (line.leftNorm + spanW * lineFracEnd).coerceIn(0.04f, 1f),
+                    bottomNorm = line.bottomNorm
+                )
+            }
+
+            SentenceWordMapping(
+                startChar = match.range.first,
+                endChar = match.range.last + 1,
+                word = rawWord,
+                box = matchedBox
+            )
+        }
+    }
+
+    private fun cleanWordToken(word: String): String =
+        word.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
 
     private fun computeHighlightsForSentence(
         sentence: String,

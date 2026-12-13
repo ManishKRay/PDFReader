@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -97,7 +98,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,6 +124,7 @@ fun HomeLibraryScreen(
     searchQuery: String,
     activeFilter: LibraryFilter,
     selectedFolder: String?,
+    activeFolderTab: String? = null,
     multiSelectIds: Set<Long>,
     settings: UserSettings,
     driveState: GoogleDriveUiState,
@@ -128,6 +132,10 @@ fun HomeLibraryScreen(
     onSearchChange: (String) -> Unit,
     onFilterChange: (LibraryFilter) -> Unit,
     onSelectFolder: (String?) -> Unit,
+    onSelectFolderTab: (String) -> Unit = {},
+    onAddFolderTabFromStorage: () -> Unit = {},
+    onToggleFolderTab: (String) -> Unit = {},
+    onRemoveFolderTab: (String) -> Unit = {},
     onToggleGridView: (Boolean) -> Unit,
     onOpenDocument: (DocumentEntity) -> Unit,
     onOpenDocumentInNewWindow: (DocumentEntity) -> Unit,
@@ -149,6 +157,8 @@ fun HomeLibraryScreen(
     onUploadDocumentToDrive: (DocumentEntity) -> Unit = {},
     onUploadDevicePdfToDrive: () -> Unit = {},
     onTogglePinFolder: (String) -> Unit,
+    onToggleStarFolder: (String) -> Unit = {},
+    onTogglePinDocument: (DocumentEntity) -> Unit = {},
     onAddFolderHomeShortcut: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
     onResyncDriveFolder: (String) -> Unit,
@@ -166,38 +176,51 @@ fun HomeLibraryScreen(
     var passwordTargetDoc by remember { mutableStateOf<DocumentEntity?>(null) }
     var passwordInput by remember { mutableStateOf("") }
     var folderToRemove by remember { mutableStateOf<String?>(null) }
+    var folderTabToRemove by remember { mutableStateOf<String?>(null) }
 
     val folderCounts = remember(documents) {
         documents.groupingBy { it.folderName }.eachCount()
     }
-    val folders = remember(folderCounts, settings.pinnedFolders) {
-        (folderCounts.keys + settings.pinnedFolders)
+    val folders = remember(folderCounts, settings.pinnedFolders, settings.starredFolders, settings.folderTabs) {
+        (folderCounts.keys + settings.pinnedFolders + settings.starredFolders + settings.folderTabs)
             .distinct()
             .sortedWith(
                 compareByDescending<String> { it in settings.pinnedFolders }
+                    .thenByDescending { it in settings.starredFolders }
                     .thenBy { it.lowercase() }
             )
     }
 
-    val pinnedFoldersList = remember(settings.pinnedFolders, folderCounts) {
-        settings.pinnedFolders.sortedBy { it.lowercase() }
+    val pinnedFoldersList = remember(settings.pinnedFolders, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        settings.pinnedFolders
+            .filter { q.isEmpty() || it.lowercase().contains(q) }
+            .sortedBy { it.lowercase() }
+    }
+    val starredFoldersList = remember(settings.starredFolders, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        settings.starredFolders
+            .filter { q.isEmpty() || it.lowercase().contains(q) }
+            .sortedBy { it.lowercase() }
     }
 
-    val displayedDocs = remember(documents, activeFilter, selectedFolder) {
+    val displayedDocs = remember(documents, activeFilter, selectedFolder, activeFolderTab, settings.pinnedDocumentIds) {
         when (activeFilter) {
             LibraryFilter.RECENT -> documents.filter { it.lastOpenedAt > 0L }.sortedByDescending { it.lastOpenedAt }
             LibraryFilter.FAVORITES -> documents.filter { it.isFavorite }
+            LibraryFilter.PINNED -> documents.filter { it.id.toString() in settings.pinnedDocumentIds }
             LibraryFilter.ALL -> documents.filter { it.lastOpenedAt > 0L }.sortedByDescending { it.lastOpenedAt }
             LibraryFilter.FOLDERS -> if (selectedFolder == null) emptyList() else documents.filter { it.folderName == selectedFolder }
+            LibraryFilter.CUSTOM_FOLDER_TAB -> if (activeFolderTab.isNullOrBlank()) emptyList() else documents.filter { it.folderName == activeFolderTab }
             LibraryFilter.DRIVE -> emptyList()
         }
     }
 
-    val topTabs = listOf(
+    val coreTabs = listOf(
         LibraryFilter.RECENT to "Recent",
-        LibraryFilter.FAVORITES to "Starred",
         LibraryFilter.FOLDERS to "Folders",
-        LibraryFilter.DRIVE to "Drive"
+        LibraryFilter.FAVORITES to "Starred",
+        LibraryFilter.PINNED to "Pin"
     )
 
     val effectiveTab = if (activeFilter == LibraryFilter.ALL) LibraryFilter.RECENT else activeFilter
@@ -241,7 +264,7 @@ fun HomeLibraryScreen(
                 }
             }
 
-            // Clean Underlined Top Tabs (Recent | Starred | Folders | Drive) — zero truncation on all screen sizes
+            // Clean Underlined Top Tabs (Recent | Folders | Starred | Pin | Custom Folder Tabs... | Drive | +)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -250,9 +273,10 @@ fun HomeLibraryScreen(
             ) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(topTabs) { (filter, label) ->
+                    items(coreTabs) { (filter, label) ->
                         val selected = effectiveTab == filter
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -276,6 +300,109 @@ fun HomeLibraryScreen(
                                     .clip(RoundedCornerShape(2.dp))
                                     .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
                             )
+                        }
+                    }
+
+                    // User-added Custom Folder Tabs from storage (supports unlimited tabs)
+                    items(settings.folderTabs, key = { "folder_tab_$it" }) { tabFolder ->
+                        val selected = effectiveTab == LibraryFilter.CUSTOM_FOLDER_TAB && activeFolderTab == tabFolder
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .combinedClickable(
+                                    onClick = { onSelectFolderTab(tabFolder) },
+                                    onLongClick = { folderTabToRemove = tabFolder }
+                                )
+                                .padding(vertical = 6.dp)
+                                .testTag("custom_folder_tab_$tabFolder")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = tabFolder,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                            )
+                        }
+                    }
+
+                    // Drive Tab
+                    item(key = "drive_tab") {
+                        val selected = effectiveTab == LibraryFilter.DRIVE
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clickable { onFilterChange(LibraryFilter.DRIVE) }
+                                .padding(vertical = 6.dp)
+                                .testTag("filter_chip_drive")
+                        ) {
+                            Text(
+                                text = "Drive",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                            )
+                        }
+                    }
+
+                    // Quick "+ Tab" button right in the top bar to add a folder tab from storage
+                    item(key = "add_folder_tab_btn") {
+                        Surface(
+                            onClick = onAddFolderTabFromStorage,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .padding(bottom = 6.dp)
+                                .testTag("add_folder_tab_from_storage_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Add,
+                                    contentDescription = "Add Folder Tab From Storage",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Tab",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }
@@ -324,8 +451,8 @@ fun HomeLibraryScreen(
                 )
             }
 
-            // Pinned Folders quick-access strip right on Home (Recent / Starred)
-            if ((effectiveTab == LibraryFilter.RECENT || effectiveTab == LibraryFilter.FAVORITES) && pinnedFoldersList.isNotEmpty()) {
+            // Pinned Folders quick-access strip right on Recent
+            if (effectiveTab == LibraryFilter.RECENT && pinnedFoldersList.isNotEmpty()) {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -388,14 +515,19 @@ fun HomeLibraryScreen(
                             folders = folders,
                             folderCounts = folderCounts,
                             pinnedFolders = settings.pinnedFolders,
+                            starredFolders = settings.starredFolders,
+                            folderTabs = settings.folderTabs,
                             isSyncedDriveFolder = isSyncedDriveFolder,
                             onOpenFolder = { onSelectFolder(it) },
                             onAddDeviceFolder = onPickDeviceFolder,
+                            onAddFolderTabFromStorage = onAddFolderTabFromStorage,
                             onSyncGoogleFolderClick = {
                                 onFilterChange(LibraryFilter.DRIVE)
                                 if (!driveState.isConnected) onConnectGoogleDrive()
                             },
                             onTogglePinFolder = onTogglePinFolder,
+                            onToggleStarFolder = onToggleStarFolder,
+                            onToggleFolderTab = onToggleFolderTab,
                             onAddFolderShortcut = onAddFolderHomeShortcut,
                             onRemoveFolder = { folderToRemove = it },
                             onResyncDriveFolder = onResyncDriveFolder,
@@ -403,6 +535,8 @@ fun HomeLibraryScreen(
                         )
                     } else {
                         val isPinned = selectedFolder in settings.pinnedFolders
+                        val isStarred = selectedFolder in settings.starredFolders
+                        val isTab = selectedFolder in settings.folderTabs
                         val isDrive = isSyncedDriveFolder(selectedFolder)
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -435,13 +569,15 @@ fun HomeLibraryScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (isDrive) {
-                                    IconButton(
-                                        onClick = { onResyncDriveFolder(selectedFolder) },
-                                        modifier = Modifier.testTag("folder_resync_button")
-                                    ) {
-                                        Icon(Icons.Default.Sync, contentDescription = "Sync folder", tint = MaterialTheme.colorScheme.primary)
-                                    }
+                                IconButton(
+                                    onClick = { onToggleStarFolder(selectedFolder) },
+                                    modifier = Modifier.testTag("folder_star_button")
+                                ) {
+                                    Icon(
+                                        if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                        contentDescription = if (isStarred) "Unstar folder" else "Star folder",
+                                        tint = if (isStarred) Color(0xFFF5B700) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                                 IconButton(
                                     onClick = { onTogglePinFolder(selectedFolder) },
@@ -453,21 +589,54 @@ fun HomeLibraryScreen(
                                         tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(
-                                    onClick = { onAddFolderHomeShortcut(selectedFolder) },
-                                    modifier = Modifier.testTag("folder_shortcut_button")
-                                ) {
-                                    Icon(Icons.Default.AddToHomeScreen, contentDescription = "Add desktop shortcut")
-                                }
-                                IconButton(
-                                    onClick = { folderToRemove = selectedFolder },
-                                    modifier = Modifier.testTag("folder_remove_button")
-                                ) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Remove folder",
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
+                                var headerMenuExpanded by remember { mutableStateOf(false) }
+                                Box {
+                                    IconButton(
+                                        onClick = { headerMenuExpanded = true },
+                                        modifier = Modifier.testTag("folder_header_more_button")
+                                    ) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "Folder actions")
+                                    }
+                                    DropdownMenu(
+                                        expanded = headerMenuExpanded,
+                                        onDismissRequest = { headerMenuExpanded = false },
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (isTab) "Remove From Tabs" else "Add As Tab") },
+                                            leadingIcon = { Icon(if (isTab) Icons.Default.Close else Icons.Default.Add, null) },
+                                            onClick = {
+                                                headerMenuExpanded = false
+                                                onToggleFolderTab(selectedFolder)
+                                            }
+                                        )
+                                        if (isDrive) {
+                                            DropdownMenuItem(
+                                                text = { Text("Sync Folder") },
+                                                leadingIcon = { Icon(Icons.Default.Sync, null) },
+                                                onClick = {
+                                                    headerMenuExpanded = false
+                                                    onResyncDriveFolder(selectedFolder)
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Add Desktop Shortcut") },
+                                            leadingIcon = { Icon(Icons.Default.AddToHomeScreen, null) },
+                                            onClick = {
+                                                headerMenuExpanded = false
+                                                onAddFolderHomeShortcut(selectedFolder)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Remove Folder") },
+                                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                headerMenuExpanded = false
+                                                folderToRemove = selectedFolder
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -477,6 +646,7 @@ fun HomeLibraryScreen(
                             displayedDocs = displayedDocs,
                             docThumbnails = docThumbnails,
                             multiSelectIds = multiSelectIds,
+                            pinnedDocumentIds = settings.pinnedDocumentIds,
                             gridViewEnabled = settings.gridViewEnabled,
                             onRequestThumbnail = onRequestThumbnail,
                             onOpenDocument = { doc ->
@@ -489,6 +659,7 @@ fun HomeLibraryScreen(
                             onLongClickDocument = { onToggleMultiSelect(it.id) },
                             onOpenDocumentInNewWindow = onOpenDocumentInNewWindow,
                             onToggleFavorite = onToggleFavorite,
+                            onTogglePinDocument = onTogglePinDocument,
                             onRemoveFromRecent = onRemoveFromRecent,
                             onRequestPasswordToggle = { doc ->
                                 passwordTargetDoc = doc
@@ -503,11 +674,202 @@ fun HomeLibraryScreen(
                     }
                 }
 
+                LibraryFilter.CUSTOM_FOLDER_TAB -> {
+                    val tabFolder = activeFolderTab.orEmpty()
+                    val isPinned = tabFolder in settings.pinnedFolders
+                    val isStarred = tabFolder in settings.starredFolders
+                    val isDrive = isSyncedDriveFolder(tabFolder)
+                    val count = displayedDocs.size
+                    if (tabFolder.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    if (isDrive) Icons.Default.CloudDone else Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tabFolder,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$count ${if (count == 1) "file" else "files"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = { onToggleStarFolder(tabFolder) }) {
+                                    Icon(
+                                        if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                        contentDescription = if (isStarred) "Unstar folder" else "Star folder",
+                                        tint = if (isStarred) Color(0xFFF5B700) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = { onTogglePinFolder(tabFolder) }) {
+                                    Icon(
+                                        Icons.Default.PushPin,
+                                        contentDescription = if (isPinned) "Unpin folder" else "Pin folder",
+                                        tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { folderTabToRemove = tabFolder },
+                                    modifier = Modifier.testTag("close_folder_tab_button")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Remove Tab",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    }
+                    DocumentCollectionContent(
+                        displayedDocs = displayedDocs,
+                        docThumbnails = docThumbnails,
+                        multiSelectIds = multiSelectIds,
+                        pinnedDocumentIds = settings.pinnedDocumentIds,
+                        gridViewEnabled = settings.gridViewEnabled,
+                        emptyMessage = "No files in \"$tabFolder\"",
+                        onRequestThumbnail = onRequestThumbnail,
+                        onOpenDocument = { doc ->
+                            if (multiSelectIds.isNotEmpty()) onToggleMultiSelect(doc.id)
+                            else if (doc.isPasswordLocked) {
+                                passwordTargetDoc = doc
+                                passwordInput = ""
+                            } else onOpenDocument(doc)
+                        },
+                        onLongClickDocument = { onToggleMultiSelect(it.id) },
+                        onOpenDocumentInNewWindow = onOpenDocumentInNewWindow,
+                        onToggleFavorite = onToggleFavorite,
+                        onTogglePinDocument = onTogglePinDocument,
+                        onRemoveFromRecent = onRemoveFromRecent,
+                        onRequestPasswordToggle = { doc ->
+                            passwordTargetDoc = doc
+                            passwordInput = ""
+                        },
+                        onPinToHome = onPinToHome,
+                        onUploadToDrive = onUploadDocumentToDrive,
+                        onPrint = onPrint,
+                        onDelete = onDelete,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                LibraryFilter.FAVORITES -> {
+                    DocumentCollectionContent(
+                        displayedDocs = displayedDocs,
+                        docThumbnails = docThumbnails,
+                        multiSelectIds = multiSelectIds,
+                        pinnedDocumentIds = settings.pinnedDocumentIds,
+                        gridViewEnabled = settings.gridViewEnabled,
+                        headerFolders = starredFoldersList,
+                        headerFoldersTitle = "Starred Folders",
+                        filesSectionTitle = if (starredFoldersList.isNotEmpty()) "Starred Files" else null,
+                        emptyMessage = "No starred files or folders yet",
+                        folderCounts = folderCounts,
+                        pinnedFolders = settings.pinnedFolders,
+                        starredFolders = settings.starredFolders,
+                        isSyncedDriveFolder = isSyncedDriveFolder,
+                        onOpenHeaderFolder = { folder ->
+                            onFilterChange(LibraryFilter.FOLDERS)
+                            onSelectFolder(folder)
+                        },
+                        onToggleHeaderFolderStar = onToggleStarFolder,
+                        onToggleHeaderFolderPin = onTogglePinFolder,
+                        onRequestThumbnail = onRequestThumbnail,
+                        onOpenDocument = { doc ->
+                            if (multiSelectIds.isNotEmpty()) onToggleMultiSelect(doc.id)
+                            else if (doc.isPasswordLocked) {
+                                passwordTargetDoc = doc
+                                passwordInput = ""
+                            } else onOpenDocument(doc)
+                        },
+                        onLongClickDocument = { onToggleMultiSelect(it.id) },
+                        onOpenDocumentInNewWindow = onOpenDocumentInNewWindow,
+                        onToggleFavorite = onToggleFavorite,
+                        onTogglePinDocument = onTogglePinDocument,
+                        onRemoveFromRecent = onRemoveFromRecent,
+                        onRequestPasswordToggle = { doc ->
+                            passwordTargetDoc = doc
+                            passwordInput = ""
+                        },
+                        onPinToHome = onPinToHome,
+                        onUploadToDrive = onUploadDocumentToDrive,
+                        onPrint = onPrint,
+                        onDelete = onDelete,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                LibraryFilter.PINNED -> {
+                    DocumentCollectionContent(
+                        displayedDocs = displayedDocs,
+                        docThumbnails = docThumbnails,
+                        multiSelectIds = multiSelectIds,
+                        pinnedDocumentIds = settings.pinnedDocumentIds,
+                        gridViewEnabled = settings.gridViewEnabled,
+                        headerFolders = pinnedFoldersList,
+                        headerFoldersTitle = "Pinned Folders",
+                        filesSectionTitle = if (pinnedFoldersList.isNotEmpty()) "Pinned Files" else null,
+                        emptyMessage = "No pinned files or folders yet",
+                        folderCounts = folderCounts,
+                        pinnedFolders = settings.pinnedFolders,
+                        starredFolders = settings.starredFolders,
+                        isSyncedDriveFolder = isSyncedDriveFolder,
+                        onOpenHeaderFolder = { folder ->
+                            onFilterChange(LibraryFilter.FOLDERS)
+                            onSelectFolder(folder)
+                        },
+                        onToggleHeaderFolderStar = onToggleStarFolder,
+                        onToggleHeaderFolderPin = onTogglePinFolder,
+                        onRequestThumbnail = onRequestThumbnail,
+                        onOpenDocument = { doc ->
+                            if (multiSelectIds.isNotEmpty()) onToggleMultiSelect(doc.id)
+                            else if (doc.isPasswordLocked) {
+                                passwordTargetDoc = doc
+                                passwordInput = ""
+                            } else onOpenDocument(doc)
+                        },
+                        onLongClickDocument = { onToggleMultiSelect(it.id) },
+                        onOpenDocumentInNewWindow = onOpenDocumentInNewWindow,
+                        onToggleFavorite = onToggleFavorite,
+                        onTogglePinDocument = onTogglePinDocument,
+                        onRemoveFromRecent = onRemoveFromRecent,
+                        onRequestPasswordToggle = { doc ->
+                            passwordTargetDoc = doc
+                            passwordInput = ""
+                        },
+                        onPinToHome = onPinToHome,
+                        onUploadToDrive = onUploadDocumentToDrive,
+                        onPrint = onPrint,
+                        onDelete = onDelete,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
                 else -> {
                     DocumentCollectionContent(
                         displayedDocs = displayedDocs,
                         docThumbnails = docThumbnails,
                         multiSelectIds = multiSelectIds,
+                        pinnedDocumentIds = settings.pinnedDocumentIds,
                         gridViewEnabled = settings.gridViewEnabled,
                         onRequestThumbnail = onRequestThumbnail,
                         onOpenDocument = { doc ->
@@ -520,6 +882,7 @@ fun HomeLibraryScreen(
                         onLongClickDocument = { onToggleMultiSelect(it.id) },
                         onOpenDocumentInNewWindow = onOpenDocumentInNewWindow,
                         onToggleFavorite = onToggleFavorite,
+                        onTogglePinDocument = onTogglePinDocument,
                         onRemoveFromRecent = onRemoveFromRecent,
                         onRequestPasswordToggle = { doc ->
                             passwordTargetDoc = doc
@@ -563,6 +926,24 @@ fun HomeLibraryScreen(
             ) {
                 Text("Add Folder", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 QuickAddOptionRow(
+                    icon = Icons.Default.FolderOpen,
+                    tint = Color(0xFF3B82F6),
+                    title = "Add Folder Tab From Storage",
+                    testTag = "add_folder_tab_storage_sheet_button"
+                ) {
+                    showQuickAddSheet = false
+                    onAddFolderTabFromStorage()
+                }
+                QuickAddOptionRow(
+                    icon = Icons.Default.CreateNewFolder,
+                    tint = Color(0xFFF59E0B),
+                    title = "Add Folder From Device",
+                    testTag = "add_device_folder_button"
+                ) {
+                    showQuickAddSheet = false
+                    onPickDeviceFolder()
+                }
+                QuickAddOptionRow(
                     icon = Icons.Default.Cloud,
                     tint = Color(0xFF10B981),
                     title = "Sync Backup/FolioPDF (Google Drive)",
@@ -571,15 +952,6 @@ fun HomeLibraryScreen(
                     showQuickAddSheet = false
                     onFilterChange(LibraryFilter.DRIVE)
                     if (!driveState.isConnected) onConnectGoogleDrive()
-                }
-                QuickAddOptionRow(
-                    icon = Icons.Default.CreateNewFolder,
-                    tint = Color(0xFFF59E0B),
-                    title = "Add folder from device",
-                    testTag = "add_device_folder_button"
-                ) {
-                    showQuickAddSheet = false
-                    onPickDeviceFolder()
                 }
             }
         }
@@ -621,7 +993,7 @@ fun HomeLibraryScreen(
     folderToRemove?.let { targetFolder ->
         FolioAlertDialog(
             onDismissRequest = { folderToRemove = null },
-            title = { Text("Remove folder?") },
+            title = { Text("Remove Folder?") },
             text = {
                 Text(
                     "Remove \"$targetFolder\" from FolioPDF?",
@@ -644,6 +1016,33 @@ fun HomeLibraryScreen(
             }
         )
     }
+
+    folderTabToRemove?.let { tabName ->
+        FolioAlertDialog(
+            onDismissRequest = { folderTabToRemove = null },
+            title = { Text("Remove Tab?") },
+            text = {
+                Text(
+                    "Remove \"$tabName\" from top tabs? Your files remain in Folders.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                FolioDialogConfirmButton(
+                    text = "Remove Tab",
+                    isDestructive = true,
+                    onClick = {
+                        folderTabToRemove = null
+                        onRemoveFolderTab(tabName)
+                    },
+                    modifier = Modifier.testTag("confirm_remove_folder_tab_button")
+                )
+            },
+            dismissButton = {
+                FolioDialogCancelButton(onClick = { folderTabToRemove = null })
+            }
+        )
+    }
 }
 
 @Composable
@@ -651,11 +1050,16 @@ private fun FoldersDirectoryPane(
     folders: List<String>,
     folderCounts: Map<String, Int>,
     pinnedFolders: Set<String>,
+    starredFolders: Set<String> = emptySet(),
+    folderTabs: List<String> = emptyList(),
     isSyncedDriveFolder: (String) -> Boolean,
     onOpenFolder: (String) -> Unit,
     onAddDeviceFolder: () -> Unit,
+    onAddFolderTabFromStorage: () -> Unit = {},
     onSyncGoogleFolderClick: () -> Unit,
     onTogglePinFolder: (String) -> Unit,
+    onToggleStarFolder: (String) -> Unit = {},
+    onToggleFolderTab: (String) -> Unit = {},
     onAddFolderShortcut: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
     onResyncDriveFolder: (String) -> Unit,
@@ -667,31 +1071,44 @@ private fun FoldersDirectoryPane(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = onAddDeviceFolder,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("folders_tab_add_device_folder")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        onClick = onAddDeviceFolder,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("folders_tab_add_device_folder")
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add Folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = onAddFolderTabFromStorage,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("folders_tab_add_folder_tab")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add Folder Tab", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Button(
+                OutlinedButton(
                     onClick = onSyncGoogleFolderClick,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .testTag("folders_tab_sync_drive_folder")
                 ) {
                     Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Google Drive", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Google Drive Sync", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -710,8 +1127,11 @@ private fun FoldersDirectoryPane(
         } else {
             items(folders, key = { it }) { folder ->
                 val isPinned = folder in pinnedFolders
+                val isStarred = folder in starredFolders
+                val isTab = folder in folderTabs
                 val isDrive = isSyncedDriveFolder(folder)
                 val count = folderCounts[folder] ?: 0
+                var menuExpanded by remember { mutableStateOf(false) }
                 Surface(
                     onClick = { onOpenFolder(folder) },
                     shape = RoundedCornerShape(14.dp),
@@ -755,58 +1175,90 @@ private fun FoldersDirectoryPane(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "$count ${if (count == 1) "file" else "files"}",
+                                text = buildString {
+                                    append("$count ${if (count == 1) "file" else "files"}")
+                                    if (isTab) append(" • Tab")
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (isDrive) {
-                            IconButton(
-                                onClick = { onResyncDriveFolder(folder) },
-                                modifier = Modifier.size(38.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Sync,
-                                    contentDescription = "Sync folder",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                        IconButton(
+                            onClick = { onToggleStarFolder(folder) },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = if (isStarred) "Unstar folder" else "Star folder",
+                                tint = if (isStarred) Color(0xFFF5B700) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                         IconButton(
                             onClick = { onTogglePinFolder(folder) },
-                            modifier = Modifier.size(38.dp)
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
                                 Icons.Default.PushPin,
-                                contentDescription = if (isPinned) "Unpin folder" else "Pin to Home",
+                                contentDescription = if (isPinned) "Unpin folder" else "Pin folder",
                                 tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
-                        IconButton(
-                            onClick = { onAddFolderShortcut(folder) },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.AddToHomeScreen,
-                                contentDescription = "Add desktop shortcut",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { onRemoveFolder(folder) },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("remove_folder_icon_$folder")
-                        ) {
-                            Icon(
-                                Icons.Default.Delete,
-                                contentDescription = "Remove folder",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(19.dp)
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("folder_menu_icon_$folder")
+                            ) {
+                                Icon(
+                                    Icons.Default.MoreVert,
+                                    contentDescription = "Folder actions",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(if (isTab) "Remove From Tabs" else "Add As Tab") },
+                                    leadingIcon = { Icon(if (isTab) Icons.Default.Close else Icons.Default.Add, null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onToggleFolderTab(folder)
+                                    }
+                                )
+                                if (isDrive) {
+                                    DropdownMenuItem(
+                                        text = { Text("Sync Folder") },
+                                        leadingIcon = { Icon(Icons.Default.Sync, null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onResyncDriveFolder(folder)
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Add Desktop Shortcut") },
+                                    leadingIcon = { Icon(Icons.Default.AddToHomeScreen, null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onAddFolderShortcut(folder)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Remove Folder") },
+                                    leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRemoveFolder(folder)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -870,11 +1322,36 @@ private fun GoogleDriveBrowserPane(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (!driveState.errorMessage.isNullOrBlank()) {
+                    val clipboardManager = LocalClipboardManager.current
+                    val detectedSha1 = remember(driveState.errorMessage) {
+                        Regex("([0-9A-Fa-f]{2}:){19}[0-9A-Fa-f]{2}")
+                            .find(driveState.errorMessage)
+                            ?.value
+                            ?.uppercase()
+                    }
+                    var sha1Copied by remember(driveState.errorMessage) { mutableStateOf(false) }
                     Text(
                         text = driveState.errorMessage,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
+                    if (detectedSha1 != null) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(detectedSha1))
+                                sha1Copied = true
+                            },
+                            modifier = Modifier.testTag("drive_copy_sha1_button")
+                        ) {
+                            Icon(
+                                Icons.Default.ContentCopy,
+                                contentDescription = "Copy SHA-1 fingerprint",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (sha1Copied) "Copied SHA-1" else "Copy SHA-1")
+                        }
+                    }
                 }
 
                 if (linkedAccounts.isNotEmpty()) {
@@ -1328,12 +1805,25 @@ private fun DocumentCollectionContent(
     displayedDocs: List<DocumentEntity>,
     docThumbnails: Map<Long, Bitmap>,
     multiSelectIds: Set<Long>,
+    pinnedDocumentIds: Set<String> = emptySet(),
     gridViewEnabled: Boolean,
+    headerFolders: List<String> = emptyList(),
+    headerFoldersTitle: String? = null,
+    filesSectionTitle: String? = null,
+    emptyMessage: String = "No documents",
+    folderCounts: Map<String, Int> = emptyMap(),
+    pinnedFolders: Set<String> = emptySet(),
+    starredFolders: Set<String> = emptySet(),
+    isSyncedDriveFolder: (String) -> Boolean = { false },
+    onOpenHeaderFolder: (String) -> Unit = {},
+    onToggleHeaderFolderStar: (String) -> Unit = {},
+    onToggleHeaderFolderPin: (String) -> Unit = {},
     onRequestThumbnail: (DocumentEntity) -> Unit,
     onOpenDocument: (DocumentEntity) -> Unit,
     onLongClickDocument: (DocumentEntity) -> Unit,
     onOpenDocumentInNewWindow: (DocumentEntity) -> Unit,
     onToggleFavorite: (DocumentEntity) -> Unit,
+    onTogglePinDocument: (DocumentEntity) -> Unit = {},
     onRemoveFromRecent: (DocumentEntity) -> Unit,
     onRequestPasswordToggle: (DocumentEntity) -> Unit,
     onPinToHome: (DocumentEntity) -> Unit,
@@ -1342,7 +1832,7 @@ private fun DocumentCollectionContent(
     onDelete: (DocumentEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (displayedDocs.isEmpty()) {
+    if (displayedDocs.isEmpty() && headerFolders.isEmpty()) {
         Box(
             modifier = modifier
                 .fillMaxSize()
@@ -1356,7 +1846,7 @@ private fun DocumentCollectionContent(
                     modifier = Modifier.size(44.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text("No documents", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(emptyMessage, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     } else if (gridViewEnabled) {
@@ -1366,8 +1856,43 @@ private fun DocumentCollectionContent(
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (headerFolders.isNotEmpty()) {
+                    if (!headerFoldersTitle.isNullOrBlank()) {
+                        item(key = "header_folders_title_grid") {
+                            Text(
+                                text = headerFoldersTitle,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    items(headerFolders, key = { "header_folder_grid_$it" }) { folder ->
+                        QuickFolderCardRow(
+                            folder = folder,
+                            count = folderCounts[folder] ?: 0,
+                            isDrive = isSyncedDriveFolder(folder),
+                            isStarred = folder in starredFolders,
+                            isPinned = folder in pinnedFolders,
+                            onClick = { onOpenHeaderFolder(folder) },
+                            onToggleStar = { onToggleHeaderFolderStar(folder) },
+                            onTogglePin = { onToggleHeaderFolderPin(folder) }
+                        )
+                    }
+                    if (displayedDocs.isNotEmpty() && !filesSectionTitle.isNullOrBlank()) {
+                        item(key = "files_section_title_grid") {
+                            Text(
+                                text = filesSectionTitle,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                    }
+                }
                 items(rows) { rowDocs ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1379,6 +1904,7 @@ private fun DocumentCollectionContent(
                                 doc = doc,
                                 thumbnail = docThumbnails[doc.id],
                                 isSelected = doc.id in multiSelectIds,
+                                isPinned = doc.id.toString() in pinnedDocumentIds,
                                 modifier = Modifier.weight(1f),
                                 onClick = { onOpenDocument(doc) },
                                 onLongClick = { onLongClickDocument(doc) },
@@ -1395,18 +1921,58 @@ private fun DocumentCollectionContent(
     } else {
         LazyColumn(
             modifier = modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp)
+            contentPadding = PaddingValues(top = 8.dp, bottom = 88.dp)
         ) {
+            if (headerFolders.isNotEmpty()) {
+                if (!headerFoldersTitle.isNullOrBlank()) {
+                    item(key = "header_folders_title_list") {
+                        Text(
+                            text = headerFoldersTitle,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                items(headerFolders, key = { "header_folder_list_$it" }) { folder ->
+                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        QuickFolderCardRow(
+                            folder = folder,
+                            count = folderCounts[folder] ?: 0,
+                            isDrive = isSyncedDriveFolder(folder),
+                            isStarred = folder in starredFolders,
+                            isPinned = folder in pinnedFolders,
+                            onClick = { onOpenHeaderFolder(folder) },
+                            onToggleStar = { onToggleHeaderFolderStar(folder) },
+                            onTogglePin = { onToggleHeaderFolderPin(folder) }
+                        )
+                    }
+                }
+                if (displayedDocs.isNotEmpty() && !filesSectionTitle.isNullOrBlank()) {
+                    item(key = "files_section_title_list") {
+                        Text(
+                            text = filesSectionTitle,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
+                        )
+                    }
+                }
+            }
             items(displayedDocs, key = { it.id }) { doc ->
                 LaunchedEffect(doc.id) { onRequestThumbnail(doc) }
                 CleanDocumentListRow(
                     doc = doc,
                     thumbnail = docThumbnails[doc.id],
                     isSelected = doc.id in multiSelectIds,
+                    isPinned = doc.id.toString() in pinnedDocumentIds,
                     onClick = { onOpenDocument(doc) },
                     onLongClick = { onLongClickDocument(doc) },
                     onOpenInNewWindow = { onOpenDocumentInNewWindow(doc) },
                     onToggleFavorite = { onToggleFavorite(doc) },
+                    onTogglePin = { onTogglePinDocument(doc) },
                     onRemoveFromRecent = { onRemoveFromRecent(doc) },
                     onRequestPasswordToggle = { onRequestPasswordToggle(doc) },
                     onPinToHome = { onPinToHome(doc) },
@@ -1417,6 +1983,85 @@ private fun DocumentCollectionContent(
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                     modifier = Modifier.padding(start = 76.dp, end = 16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickFolderCardRow(
+    folder: String,
+    count: Int,
+    isDrive: Boolean,
+    isStarred: Boolean,
+    isPinned: Boolean,
+    onClick: () -> Unit,
+    onToggleStar: () -> Unit,
+    onTogglePin: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (isPinned) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("quick_folder_row_$folder")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        (if (isDrive) Color(0xFF10B981) else MaterialTheme.colorScheme.primary).copy(alpha = 0.14f)
+                    )
+            ) {
+                Icon(
+                    imageVector = if (isDrive) Icons.Default.CloudDone else Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = if (isDrive) Color(0xFF10B981) else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = folder,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$count ${if (count == 1) "file" else "files"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onToggleStar, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = if (isStarred) "Unstar folder" else "Star folder",
+                    tint = if (isStarred) Color(0xFFF5B700) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            IconButton(onClick = onTogglePin, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.Default.PushPin,
+                    contentDescription = if (isPinned) "Unpin folder" else "Pin folder",
+                    tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
@@ -1464,10 +2109,12 @@ private fun CleanDocumentListRow(
     doc: DocumentEntity,
     thumbnail: Bitmap?,
     isSelected: Boolean,
+    isPinned: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onOpenInNewWindow: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onTogglePin: () -> Unit = {},
     onRemoveFromRecent: () -> Unit,
     onRequestPasswordToggle: () -> Unit,
     onPinToHome: () -> Unit,
@@ -1578,6 +2225,15 @@ private fun CleanDocumentListRow(
             }
         }
 
+        if (isPinned) {
+            Icon(
+                Icons.Default.PushPin,
+                contentDescription = "Pinned",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+        }
         if (doc.isFavorite) {
             Icon(
                 Icons.Default.Star,
@@ -1598,14 +2254,19 @@ private fun CleanDocumentListRow(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
             ) {
                 DropdownMenuItem(
-                    text = { Text("Open in new window") },
+                    text = { Text("Open In New Window") },
                     leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
                     onClick = { menuExpanded = false; onOpenInNewWindow() }
                 )
                 DropdownMenuItem(
-                    text = { Text(if (doc.isFavorite) "Remove from Starred" else "Add to Starred") },
+                    text = { Text(if (doc.isFavorite) "Remove From Starred" else "Add To Starred") },
                     leadingIcon = { Icon(if (doc.isFavorite) Icons.Default.Star else Icons.Default.StarBorder, null) },
                     onClick = { menuExpanded = false; onToggleFavorite() }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (isPinned) "Unpin" else "Pin") },
+                    leadingIcon = { Icon(Icons.Default.PushPin, null) },
+                    onClick = { menuExpanded = false; onTogglePin() }
                 )
                 DropdownMenuItem(
                     text = { Text(if (doc.isPasswordLocked) "Unlock PDF" else "Set Password") },
@@ -1613,13 +2274,13 @@ private fun CleanDocumentListRow(
                     onClick = { menuExpanded = false; onRequestPasswordToggle() }
                 )
                 DropdownMenuItem(
-                    text = { Text("Add desktop shortcut") },
+                    text = { Text("Add Desktop Shortcut") },
                     leadingIcon = { Icon(Icons.Default.AddToHomeScreen, null) },
                     onClick = { menuExpanded = false; onPinToHome() }
                 )
                 if (format == DocFormat.PDF) {
                     DropdownMenuItem(
-                        text = { Text(if (doc.driveFileId.isNotBlank()) "Sync to Backup/FolioPDF" else "Upload to Backup/FolioPDF") },
+                        text = { Text(if (doc.driveFileId.isNotBlank()) "Sync To Backup/FolioPDF" else "Upload To Backup/FolioPDF") },
                         leadingIcon = { Icon(if (doc.driveFileId.isNotBlank()) Icons.Default.CloudDone else Icons.Default.CloudUpload, null) },
                         onClick = { menuExpanded = false; onUploadToDrive() }
                     )
@@ -1631,7 +2292,7 @@ private fun CleanDocumentListRow(
                 )
                 if (doc.lastOpenedAt > 0L) {
                     DropdownMenuItem(
-                        text = { Text("Remove from Recent") },
+                        text = { Text("Remove From Recent") },
                         leadingIcon = { Icon(Icons.Default.Close, null) },
                         onClick = { menuExpanded = false; onRemoveFromRecent() }
                     )
@@ -1652,6 +2313,7 @@ private fun DocumentGridCard(
     doc: DocumentEntity,
     thumbnail: Bitmap?,
     isSelected: Boolean,
+    isPinned: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -1689,6 +2351,17 @@ private fun DocumentGridCard(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(30.dp)
+                    )
+                }
+                if (isPinned) {
+                    Icon(
+                        Icons.Default.PushPin,
+                        contentDescription = "Pinned",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .size(16.dp)
                     )
                 }
                 IconButton(

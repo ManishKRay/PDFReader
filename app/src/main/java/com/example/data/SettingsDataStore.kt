@@ -56,6 +56,8 @@ data class UserSettings(
     val kindleModeEnabled: Boolean = false,
     val tapToTurnEnabled: Boolean = false,
     val reflowFontSizeSp: Int = 18,
+    val reflowLineSpacing: Float = 1.55f,
+    val reflowUseSerif: Boolean = true,
     val autoCropMargins: Boolean = false,
     val contrastBooster: Boolean = false,
     val autoScrollSpeed: Float = 1.0f,
@@ -66,10 +68,14 @@ data class UserSettings(
     val biometricGlobalEnabled: Boolean = false,
     val gridViewEnabled: Boolean = false,
     val pinnedFolders: Set<String> = emptySet(),
+    val starredFolders: Set<String> = emptySet(),
+    val pinnedDocumentIds: Set<String> = emptySet(),
+    val folderTabs: List<String> = emptyList(),
     val syncedDriveFolders: Set<String> = emptySet(),
     val savedSignatureJson: String = "",
     val savedInitialsJson: String = "",
     val showTranslateButton: Boolean = true,
+    val showReflowButton: Boolean = true,
     val showFullScreenButton: Boolean = true,
     val showVocabButton: Boolean = true,
     val showReadAloudButton: Boolean = true,
@@ -95,6 +101,8 @@ class SettingsRepository(private val context: Context) {
         val KINDLE_MODE = booleanPreferencesKey("kindle_mode")
         val TAP_TO_TURN = booleanPreferencesKey("tap_to_turn")
         val REFLOW_FONT_SP = intPreferencesKey("reflow_font_sp")
+        val REFLOW_LINE_SPACING = floatPreferencesKey("reflow_line_spacing")
+        val REFLOW_USE_SERIF = booleanPreferencesKey("reflow_use_serif")
         val AUTO_CROP = booleanPreferencesKey("auto_crop")
         val CONTRAST_BOOST = booleanPreferencesKey("contrast_boost")
         val AUTO_SCROLL_SPEED = floatPreferencesKey("auto_scroll_speed")
@@ -105,10 +113,14 @@ class SettingsRepository(private val context: Context) {
         val BIOMETRIC_GLOBAL = booleanPreferencesKey("biometric_global")
         val GRID_VIEW = booleanPreferencesKey("grid_view")
         val PINNED_FOLDERS = stringSetPreferencesKey("pinned_folders")
+        val STARRED_FOLDERS = stringSetPreferencesKey("starred_folders")
+        val PINNED_DOCUMENT_IDS = stringSetPreferencesKey("pinned_document_ids")
+        val FOLDER_TABS = stringPreferencesKey("folder_tabs_json")
         val SYNCED_DRIVE_FOLDERS = stringSetPreferencesKey("synced_drive_folders")
         val SAVED_SIGNATURE_JSON = stringPreferencesKey("saved_signature_json")
         val SAVED_INITIALS_JSON = stringPreferencesKey("saved_initials_json")
         val SHOW_TRANSLATE_BUTTON = booleanPreferencesKey("show_translate_button")
+        val SHOW_REFLOW_BUTTON = booleanPreferencesKey("show_reflow_button")
         val SHOW_FULLSCREEN_BUTTON = booleanPreferencesKey("show_fullscreen_button")
         val SHOW_VOCAB_BUTTON = booleanPreferencesKey("show_vocab_button")
         val SHOW_READ_ALOUD_BUTTON = booleanPreferencesKey("show_read_aloud_button")
@@ -137,6 +149,8 @@ class SettingsRepository(private val context: Context) {
             kindleModeEnabled = prefs[Keys.KINDLE_MODE] ?: false,
             tapToTurnEnabled = prefs[Keys.TAP_TO_TURN] ?: false,
             reflowFontSizeSp = prefs[Keys.REFLOW_FONT_SP] ?: 18,
+            reflowLineSpacing = (prefs[Keys.REFLOW_LINE_SPACING] ?: 1.55f).coerceIn(1.2f, 2.2f),
+            reflowUseSerif = prefs[Keys.REFLOW_USE_SERIF] ?: true,
             autoCropMargins = prefs[Keys.AUTO_CROP] ?: false,
             contrastBooster = prefs[Keys.CONTRAST_BOOST] ?: false,
             autoScrollSpeed = prefs[Keys.AUTO_SCROLL_SPEED] ?: 1.0f,
@@ -147,10 +161,14 @@ class SettingsRepository(private val context: Context) {
             biometricGlobalEnabled = prefs[Keys.BIOMETRIC_GLOBAL] ?: false,
             gridViewEnabled = prefs[Keys.GRID_VIEW] ?: false,
             pinnedFolders = prefs[Keys.PINNED_FOLDERS] ?: emptySet(),
+            starredFolders = prefs[Keys.STARRED_FOLDERS] ?: emptySet(),
+            pinnedDocumentIds = prefs[Keys.PINNED_DOCUMENT_IDS] ?: emptySet(),
+            folderTabs = parseStringList(prefs[Keys.FOLDER_TABS]),
             syncedDriveFolders = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet(),
             savedSignatureJson = prefs[Keys.SAVED_SIGNATURE_JSON] ?: "",
             savedInitialsJson = prefs[Keys.SAVED_INITIALS_JSON] ?: "",
             showTranslateButton = prefs[Keys.SHOW_TRANSLATE_BUTTON] ?: true,
+            showReflowButton = prefs[Keys.SHOW_REFLOW_BUTTON] ?: true,
             showFullScreenButton = prefs[Keys.SHOW_FULLSCREEN_BUTTON] ?: true,
             showVocabButton = prefs[Keys.SHOW_VOCAB_BUTTON] ?: true,
             showReadAloudButton = prefs[Keys.SHOW_READ_ALOUD_BUTTON] ?: true,
@@ -163,6 +181,25 @@ class SettingsRepository(private val context: Context) {
             linkedGoogleAccounts = parseLinkedAccounts(prefs[Keys.LINKED_GOOGLE_ACCOUNTS]),
             activeGoogleAccountEmail = prefs[Keys.ACTIVE_GOOGLE_ACCOUNT] ?: ""
         )
+    }
+
+    private fun parseStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val value = arr.optString(i, "").trim()
+                    if (value.isNotEmpty() && value !in this) add(value)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeStringList(items: List<String>): String {
+        val arr = JSONArray()
+        items.distinct().forEach { arr.put(it) }
+        return arr.toString()
     }
 
     private fun parseLinkedAccounts(raw: String?): List<LinkedGoogleAccount> {
@@ -258,6 +295,14 @@ class SettingsRepository(private val context: Context) {
         context.folioDataStore.edit { it[Keys.REFLOW_FONT_SP] = sizeSp.coerceIn(13, 30) }
     }
 
+    suspend fun setReflowLineSpacing(multiplier: Float) {
+        context.folioDataStore.edit { it[Keys.REFLOW_LINE_SPACING] = multiplier.coerceIn(1.2f, 2.2f) }
+    }
+
+    suspend fun setReflowUseSerif(useSerif: Boolean) {
+        context.folioDataStore.edit { it[Keys.REFLOW_USE_SERIF] = useSerif }
+    }
+
     suspend fun setAutoCrop(enabled: Boolean) {
         context.folioDataStore.edit { it[Keys.AUTO_CROP] = enabled }
     }
@@ -319,10 +364,55 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun toggleStarredFolder(folderName: String) {
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.STARRED_FOLDERS] ?: emptySet()
+            prefs[Keys.STARRED_FOLDERS] = if (folderName in current) current - folderName else current + folderName
+        }
+    }
+
+    suspend fun togglePinnedDocument(docId: Long) {
+        val key = docId.toString()
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.PINNED_DOCUMENT_IDS] ?: emptySet()
+            prefs[Keys.PINNED_DOCUMENT_IDS] = if (key in current) current - key else current + key
+        }
+    }
+
+    suspend fun removePinnedDocument(docId: Long) {
+        val key = docId.toString()
+        context.folioDataStore.edit { prefs ->
+            val current = prefs[Keys.PINNED_DOCUMENT_IDS] ?: emptySet()
+            if (key in current) prefs[Keys.PINNED_DOCUMENT_IDS] = current - key
+        }
+    }
+
+    suspend fun addFolderTab(folderName: String) {
+        val trimmed = folderName.trim()
+        if (trimmed.isEmpty()) return
+        context.folioDataStore.edit { prefs ->
+            val current = parseStringList(prefs[Keys.FOLDER_TABS])
+            if (trimmed !in current) {
+                prefs[Keys.FOLDER_TABS] = encodeStringList(current + trimmed)
+            }
+        }
+    }
+
+    suspend fun removeFolderTab(folderName: String) {
+        context.folioDataStore.edit { prefs ->
+            val current = parseStringList(prefs[Keys.FOLDER_TABS])
+            prefs[Keys.FOLDER_TABS] = encodeStringList(current.filterNot { it == folderName })
+        }
+    }
+
     suspend fun removeFolderMetadata(localFolderName: String) {
         context.folioDataStore.edit { prefs ->
             val currentPinned = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
             prefs[Keys.PINNED_FOLDERS] = currentPinned - localFolderName
+            val currentStarred = prefs[Keys.STARRED_FOLDERS] ?: emptySet()
+            prefs[Keys.STARRED_FOLDERS] = currentStarred - localFolderName
+            val currentTabs = parseStringList(prefs[Keys.FOLDER_TABS])
+            prefs[Keys.FOLDER_TABS] = encodeStringList(currentTabs.filterNot { it == localFolderName })
             val currentSynced = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
             prefs[Keys.SYNCED_DRIVE_FOLDERS] = currentSynced.filterNot {
                 it.substringAfter('|', "") == localFolderName
@@ -340,6 +430,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShowTranslateButton(visible: Boolean) {
         context.folioDataStore.edit { it[Keys.SHOW_TRANSLATE_BUTTON] = visible }
+    }
+
+    suspend fun setShowReflowButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_REFLOW_BUTTON] = visible }
     }
 
     suspend fun setShowFullScreenButton(visible: Boolean) {

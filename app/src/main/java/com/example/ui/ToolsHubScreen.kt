@@ -25,7 +25,6 @@ import androidx.compose.material.icons.automirrored.filled.ChromeReaderMode
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
@@ -95,7 +94,6 @@ fun ToolsHubScreen(
     isBusy: Boolean,
     onPickImagesToPdf: () -> Unit,
     onOrganizeOrSplit: (DocumentEntity, List<PageOrganizerItem>, String) -> Unit,
-    onCompressPdf: (DocumentEntity, Int) -> Unit,
     onConvertPdf: (DocumentEntity, String) -> Unit,
     onLockPassword: (DocumentEntity, String) -> Unit,
     onUnlockPassword: (DocumentEntity, String) -> Unit,
@@ -109,7 +107,6 @@ fun ToolsHubScreen(
 
     var selectedCategory by remember { mutableStateOf(ToolCategory.ALL) }
     var showOrganizerDialog by remember { mutableStateOf(false) }
-    var showCompressDialog by remember { mutableStateOf(false) }
     var showConvertDialog by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
 
@@ -136,16 +133,6 @@ fun ToolsHubScreen(
                 categories = setOf(ToolCategory.ALL, ToolCategory.EDIT),
                 testTag = "tool_page_organizer",
                 onClick = { showOrganizerDialog = true }
-            ),
-            HubToolItem(
-                id = "compress_pdf",
-                title = "Compress",
-                subtitle = "Reduce PDF file size for sharing",
-                icon = Icons.Default.Compress,
-                accent = Color(0xFF2DD4BF),
-                categories = setOf(ToolCategory.ALL, ToolCategory.EDIT, ToolCategory.CONVERT),
-                testTag = "tool_compress_pdf",
-                onClick = { showCompressDialog = true }
             ),
             HubToolItem(
                 id = "export_pdf",
@@ -305,14 +292,6 @@ fun ToolsHubScreen(
             pdfs = unlockedPdfs,
             onDismiss = { showOrganizerDialog = false },
             onConfirm = { doc, items, title -> showOrganizerDialog = false; onOrganizeOrSplit(doc, items, title) }
-        )
-    }
-
-    if (showCompressDialog) {
-        CompressPdfDialog(
-            pdfs = unlockedPdfs,
-            onDismiss = { showCompressDialog = false },
-            onCompress = { doc, quality -> showCompressDialog = false; onCompressPdf(doc, quality) }
         )
     }
 
@@ -479,39 +458,6 @@ private fun PageOrganizerDialog(
                 text = "Save (${itemsList.size}p)",
                 enabled = chosenDoc != null && itemsList.isNotEmpty(),
                 onClick = { onConfirm(chosenDoc!!, itemsList.toList(), outName) }
-            )
-        },
-        dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }
-    )
-}
-
-@Composable
-private fun CompressPdfDialog(
-    pdfs: List<DocumentEntity>,
-    onDismiss: () -> Unit,
-    onCompress: (DocumentEntity, Int) -> Unit
-) {
-    var chosen by remember { mutableStateOf(pdfs.firstOrNull()) }
-    var quality by remember { mutableFloatStateOf(55f) }
-    FolioAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Compress PDF") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                pdfs.take(5).forEach { d ->
-                    OutlinedButton(onClick = { chosen = d }, modifier = Modifier.fillMaxWidth()) {
-                        Text("${if (chosen?.id == d.id) "● " else ""}${d.title} (${formatFileSize(d.fileSizeBytes)})")
-                    }
-                }
-                Text("Image Quality: ${quality.toInt()}%", style = MaterialTheme.typography.labelMedium)
-                Slider(value = quality, onValueChange = { quality = it }, valueRange = 30f..85f)
-            }
-        },
-        confirmButton = {
-            FolioDialogConfirmButton(
-                text = "Compress",
-                enabled = chosen != null,
-                onClick = { onCompress(chosen!!, quality.toInt()) }
             )
         },
         dismissButton = { FolioDialogCancelButton(onClick = onDismiss) }

@@ -65,6 +65,7 @@ fun SettingsScreen(
     onSetLanguage: (SupportedLanguage) -> Unit,
     onSetAutoAddVocab: (Boolean) -> Unit,
     onSetShowTranslateButton: (Boolean) -> Unit = {},
+    onSetShowReflowButton: (Boolean) -> Unit = {},
     onSetShowFullScreenButton: (Boolean) -> Unit = {},
     onSetShowVocabButton: (Boolean) -> Unit = {},
     onSetShowReadAloudButton: (Boolean) -> Unit = {},
@@ -280,6 +281,14 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsSwitchRow(
+                    title = "Reflow / Liquid Mode button",
+                    subtitle = "Show Reflow (Liquid Mode) icon in the top bar",
+                    checked = settings.showReflowButton,
+                    testTag = "settings_show_reflow_btn",
+                    onCheckedChange = onSetShowReflowButton
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsSwitchRow(
                     title = "Full Screen button",
                     subtitle = "Show Full Screen icon in the top bar",
                     checked = settings.showFullScreenButton,
@@ -346,7 +355,7 @@ fun SettingsScreen(
                 )
                 SettingsSwitchRow(
                     title = "Auto-save tapped words",
-                    subtitle = "Save looked-up words to Vocabulary Vault automatically",
+                    subtitle = "Save looked-up words to Vocabulary automatically",
                     checked = settings.autoAddVocabOnTap,
                     testTag = "settings_auto_add_vocab_switch",
                     onCheckedChange = onSetAutoAddVocab

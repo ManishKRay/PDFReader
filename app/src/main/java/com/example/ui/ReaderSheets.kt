@@ -41,11 +41,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
@@ -116,6 +114,7 @@ internal fun ReaderViewSettingsSheet(
     onToggleFullScreen: () -> Unit,
     onToggleAutoCrop: (Boolean) -> Unit,
     onToggleContrast: (Boolean) -> Unit,
+    onSetReflowFontSize: (Int) -> Unit = {},
     onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -138,7 +137,7 @@ internal fun ReaderViewSettingsSheet(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
                 Spacer(Modifier.width(4.dp))
-                Text("View settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text("View Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             }
 
             Spacer(Modifier.height(4.dp))
@@ -155,7 +154,7 @@ internal fun ReaderViewSettingsSheet(
             )
             ViewSettingModeRow(
                 icon = Icons.Default.Description,
-                label = "Single page",
+                label = "Single Page",
                 selected = !isReflowMode && settings.pdfScrollMode == PdfScrollMode.SINGLE_PAGE,
                 tag = "view_mode_single",
                 onClick = {
@@ -165,14 +164,42 @@ internal fun ReaderViewSettingsSheet(
             )
             ViewSettingModeRow(
                 icon = Icons.AutoMirrored.Filled.ChromeReaderMode,
-                label = "Reading Mode",
+                label = "Reflow / Liquid Mode",
                 selected = isReflowMode,
                 tag = "view_mode_reflow",
                 onClick = { if (!isReflowMode) onToggleReflow() }
             )
+            if (isReflowMode) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        "Text Size",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Slider(
+                        value = settings.reflowFontSizeSp.toFloat(),
+                        onValueChange = { onSetReflowFontSize(it.toInt()) },
+                        valueRange = 13f..30f,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp)
+                            .testTag("view_settings_reflow_font_slider")
+                    )
+                    Text(
+                        "${settings.reflowFontSizeSp}sp",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
             ViewSettingModeRow(
                 icon = Icons.Default.SwapHoriz,
-                label = "Horizontal swipe",
+                label = "Horizontal Swipe",
                 selected = !isReflowMode && settings.pdfScrollMode == PdfScrollMode.HORIZONTAL_SWIPE,
                 tag = "view_mode_horizontal",
                 onClick = {
@@ -182,7 +209,7 @@ internal fun ReaderViewSettingsSheet(
             )
             ViewSettingModeRow(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
-                label = "Double-page book",
+                label = "Double Page Book",
                 selected = !isReflowMode && settings.pdfScrollMode == PdfScrollMode.BOOK_SPREAD,
                 tag = "view_mode_book",
                 onClick = {
@@ -314,7 +341,7 @@ internal fun ReaderViewSettingsSheet(
                 Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Tap-to-Turn Pages", style = MaterialTheme.typography.bodyLarge)
+                    Text("Tap To Turn Pages", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         "Left 25% previous • Right 75% next",
                         style = MaterialTheme.typography.labelSmall,
@@ -330,7 +357,7 @@ internal fun ReaderViewSettingsSheet(
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.Fullscreen, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(12.dp))
-                Text("Full-Screen Mode", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                Text("Full Screen", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                 Switch(checked = isFullScreen, onCheckedChange = { onToggleFullScreen() })
             }
         }
@@ -417,10 +444,12 @@ internal fun ReaderOptionsBottomSheet(
     doc: DocumentEntity,
     annotationsCount: Int,
     isAutoScrolling: Boolean,
+    isReflowMode: Boolean = false,
     driveSyncBadgeText: String = "",
     onToggleFavorite: () -> Unit,
     onPrint: () -> Unit,
     onOpenViewSettings: () -> Unit,
+    onToggleReflow: () -> Unit = {},
     onOpenPages: () -> Unit,
     onToggleFullScreen: () -> Unit,
     onOpenVocabulary: () -> Unit,
@@ -428,10 +457,7 @@ internal fun ReaderOptionsBottomSheet(
     onOpenComments: () -> Unit,
     onAddBookmark: () -> Unit,
     onOpenEditPdf: () -> Unit,
-    onOpenExportAs: () -> Unit,
-    onCompressPdf: () -> Unit,
     onSetPassword: () -> Unit,
-    onSetAsDefaultViewer: () -> Unit,
     onOpenNewWindow: () -> Unit,
     onTranslateWholePdf: () -> Unit,
     onToggleAutoScroll: () -> Unit,
@@ -503,34 +529,37 @@ internal fun ReaderOptionsBottomSheet(
             }
 
             item {
-                // Navigation & View (matches screenshot)
-                SheetActionRow(Icons.Default.AutoStories, "View settings", hasChevron = true, tag = "menu_view_settings") { onDismiss(); onOpenViewSettings() }
+                // Navigation & View
+                SheetActionRow(Icons.Default.AutoStories, "View Settings", hasChevron = true, tag = "menu_view_settings") { onDismiss(); onOpenViewSettings() }
+                SheetActionRow(
+                    icon = Icons.AutoMirrored.Filled.ChromeReaderMode,
+                    label = if (isReflowMode) "Exit Reflow / Liquid Mode" else "Reflow / Liquid Mode",
+                    iconTint = if (isReflowMode) Color(0xFF14B8A6) else MaterialTheme.colorScheme.onSurface,
+                    tag = "menu_reflow_mode"
+                ) { onDismiss(); onToggleReflow() }
                 SheetActionRow(Icons.Default.GridView, "Pages", hasChevron = true, tag = "menu_pages") { onDismiss(); onOpenPages() }
                 SheetActionRow(Icons.Default.Bookmarks, "Bookmarks", hasChevron = true, tag = "menu_bookmarks") { onDismiss(); onOpenBookmarks() }
                 SheetActionRow(Icons.Default.ChatBubbleOutline, "Comment List ($annotationsCount)", hasChevron = true, tag = "menu_comments") { onDismiss(); onOpenComments() }
-                SheetActionRow(Icons.Default.BookmarkAdd, "Add bookmark", tag = "menu_add_bookmark") { onDismiss(); onAddBookmark() }
+                SheetActionRow(Icons.Default.BookmarkAdd, "Add Bookmark", tag = "menu_add_bookmark") { onDismiss(); onAddBookmark() }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
                 // PDF Edit & Tools
                 SheetActionRow(Icons.Default.Edit, "Edit PDF", tag = "menu_edit_pdf") { onDismiss(); onOpenEditPdf() }
-                SheetActionRow(Icons.Default.FileDownload, "Export as...", tag = "menu_export_as") { onDismiss(); onOpenExportAs() }
-                SheetActionRow(Icons.Default.Compress, "Compress PDF", tag = "menu_compress_pdf") { onDismiss(); onCompressPdf() }
-                SheetActionRow(Icons.Default.Lock, "Set password", tag = "menu_set_password") { onDismiss(); onSetPassword() }
+                SheetActionRow(Icons.Default.Lock, "Set Password", tag = "menu_set_password") { onDismiss(); onSetPassword() }
                 SheetActionRow(Icons.Default.Translate, "Translate", tag = "menu_translate_pdf") { onDismiss(); onTranslateWholePdf() }
-                SheetActionRow(Icons.Default.Headphones, "Read aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
-                SheetActionRow(Icons.Default.Fullscreen, "Full-Screen View", tag = "menu_fullscreen") { onDismiss(); onToggleFullScreen() }
-                SheetActionRow(Icons.Default.Abc, "Vocabulary Vault", hasChevron = true, tag = "menu_vocab") { onDismiss(); onOpenVocabulary() }
-                SheetActionRow(Icons.Default.OpenInNew, "Open another PDF window", tag = "menu_new_window") { onDismiss(); onOpenNewWindow() }
-                SheetActionRow(Icons.Default.SwapVert, if (isAutoScrolling) "Stop Auto-Scroll" else "Hands-Free Auto-Scroll", tag = "menu_autoscroll") { onDismiss(); onToggleAutoScroll() }
+                SheetActionRow(Icons.Default.Headphones, "Read Aloud", tag = "menu_read_aloud") { onDismiss(); onReadAloud() }
+                SheetActionRow(Icons.Default.Fullscreen, "Full Screen", tag = "menu_fullscreen") { onDismiss(); onToggleFullScreen() }
+                SheetActionRow(Icons.Default.Abc, "Vocabulary", hasChevron = true, tag = "menu_vocab") { onDismiss(); onOpenVocabulary() }
+                SheetActionRow(Icons.Default.OpenInNew, "Open Another PDF Window", tag = "menu_new_window") { onDismiss(); onOpenNewWindow() }
+                SheetActionRow(Icons.Default.SwapVert, if (isAutoScrolling) "Stop Auto Scroll" else "Auto Scroll", tag = "menu_autoscroll") { onDismiss(); onToggleAutoScroll() }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                SheetActionRow(Icons.Default.PictureAsPdf, "Set as default viewer", tag = "menu_default_viewer") { onDismiss(); onSetAsDefaultViewer() }
-                SheetActionRow(Icons.Default.ContentCopy, "Save a copy", tag = "menu_save_copy") { onDismiss(); onSaveCopy() }
+                SheetActionRow(Icons.Default.ContentCopy, "Save Copy", tag = "menu_save_copy") { onDismiss(); onSaveCopy() }
                 SheetActionRow(
                     icon = if (isDriveBacked) Icons.Default.CloudDone else Icons.Default.CloudUpload,
-                    label = if (isDriveBacked) "Sync to Backup/FolioPDF now" else "Upload to Backup/FolioPDF",
+                    label = if (isDriveBacked) "Sync To Backup/FolioPDF" else "Upload To Backup/FolioPDF",
                     iconTint = if (isDriveBacked) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
                     tag = "menu_save_drive"
                 ) { onDismiss(); onSaveToGoogleDrive() }
@@ -573,7 +602,7 @@ internal fun ReaderPagesGridSheet(
                     onClick = { onDismiss(); onOpenGoToPageDialog() },
                     modifier = Modifier.testTag("pages_sheet_goto_btn")
                 ) {
-                    Text("Go to page")
+                    Text("Go To Page")
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -636,33 +665,6 @@ internal fun ReaderPagesGridSheet(
                     }
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun ReaderExportAsSheet(
-    docTitle: String,
-    onExportWord: () -> Unit,
-    onExportText: () -> Unit,
-    onExportHighlights: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    FolioBottomSheet(
-        onDismissRequest = onDismiss
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-        ) {
-            Text("Export \"$docTitle\" as…", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(10.dp))
-            SheetActionRow(Icons.Default.Description, "Word document (.docx)", tag = "export_as_docx") { onDismiss(); onExportWord() }
-            SheetActionRow(Icons.Default.Summarize, "Plain text (.txt)", tag = "export_as_txt") { onDismiss(); onExportText() }
-            SheetActionRow(Icons.Default.ChatBubbleOutline, "Highlights & Notes (.txt)", tag = "export_as_highlights") { onDismiss(); onExportHighlights() }
         }
     }
 }
@@ -783,7 +785,7 @@ internal fun ReaderMoreToolsSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("More tools", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("More Tools", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             tiles.chunked(4).forEach { rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),

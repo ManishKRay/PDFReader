@@ -76,8 +76,10 @@ enum class MainDestination {
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     RECENT("Recent"),
-    FAVORITES("Starred"),
     FOLDERS("Folders"),
+    FAVORITES("Starred"),
+    PINNED("Pin"),
+    CUSTOM_FOLDER_TAB("Folder"),
     DRIVE("Drive")
 }
 
@@ -143,6 +145,17 @@ data class WordLookupState(
     val isLoading: Boolean = false
 )
 
+data class ReflowParagraphBlock(
+    val text: String,
+    val isHeading: Boolean = false
+)
+
+data class PdfSearchMatch(
+    val pageIndex: Int,
+    val box: WordBoundingBox?,
+    val matchedText: String = ""
+)
+
 data class ReaderUiState(
     val openTabIds: List<Long> = emptyList(),
     val activeDocId: Long? = null,
@@ -167,11 +180,17 @@ data class ReaderUiState(
     val splitSecondaryPage: Int = 0,
     val currentPageText: String = "",
     val parsedTextPages: List<String> = emptyList(),
+    val reflowPages: Map<Int, List<ReflowParagraphBlock>> = emptyMap(),
+    val reflowExtractingPages: Set<Int> = emptySet(),
     val pageWordBoxes: List<WordBoundingBox> = emptyList(),
     val pageWordBoxesByPage: Map<Int, List<WordBoundingBox>> = emptyMap(),
     val selectedWordBox: WordBoundingBox? = null,
     val selectedWordPageIndex: Int? = null,
     val showWordActionMenu: Boolean = false,
+    val searchQuery: String = "",
+    val searchMatches: List<PdfSearchMatch> = emptyList(),
+    val currentSearchMatchIndex: Int = 0,
+    val isSearchingDocument: Boolean = false,
     val isWholeViewTranslated: Boolean = false,
     val isTranslatingWholeView: Boolean = false,
     val wholeViewTranslationLanguage: SupportedLanguage? = null,
@@ -201,6 +220,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     private val translatingPageKeys = mutableSetOf<Triple<Long, String, Int>>()
     private val docTranslationCache = mutableMapOf<Pair<Long, String>, MutableMap<Int, String>>()
     private val docOverlayTranslationCache = mutableMapOf<Pair<Long, String>, MutableMap<Int, List<TranslatedTextBlock>>>()
+    private val extractingReflowKeys = mutableSetOf<Pair<Long, Int>>()
+    private val reflowPageCache = mutableMapOf<Long, MutableMap<Int, List<ReflowParagraphBlock>>>()
     private var wholeViewTranslationJob: Job? = null
     private var autoSavePdfJob: Job? = null
     private var fastSidecarPushJob: Job? = null
@@ -228,6 +249,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedFolder = MutableStateFlow<String?>(null)
     val selectedFolder: StateFlow<String?> = _selectedFolder.asStateFlow()
+
+    private val _activeFolderTab = MutableStateFlow<String?>(null)
+    val activeFolderTab: StateFlow<String?> = _activeFolderTab.asStateFlow()
 
     private val _multiSelectIds = MutableStateFlow<Set<Long>>(emptySet())
     val multiSelectIds: StateFlow<Set<Long>> = _multiSelectIds.asStateFlow()
@@ -408,10 +432,17 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun setLibraryFilter(filter: LibraryFilter) {
         _libraryFilter.value = filter
         if (filter != LibraryFilter.FOLDERS) _selectedFolder.value = null
+        if (filter != LibraryFilter.CUSTOM_FOLDER_TAB) _activeFolderTab.value = null
     }
 
     fun selectFolder(folder: String?) {
         _selectedFolder.value = folder
+    }
+
+    fun selectFolderTab(folderName: String) {
+        _activeFolderTab.value = folderName
+        _selectedFolder.value = null
+        _libraryFilter.value = LibraryFilter.CUSTOM_FOLDER_TAB
     }
 
     fun toggleMultiSelect(docId: Long) {
@@ -489,6 +520,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val activeLang = _readerState.value.wholeViewTranslationLanguage ?: settings.value.language
             val cachedTrans = docTranslationCache[docId to activeLang.code]?.toMap().orEmpty()
             val cachedOverlays = docOverlayTranslationCache[docId to activeLang.code]?.toMap().orEmpty()
+            val cachedReflow = reflowPageCache[docId]?.toMap().orEmpty()
             _readerState.update { rs ->
                 val tabs = if (docId in rs.openTabIds) rs.openTabIds else rs.openTabIds + docId
                 rs.copy(
@@ -497,12 +529,21 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     activeTool = EditorToolMode.NONE,
                     pageBitmaps = if (changedDoc) emptyMap() else rs.pageBitmaps,
                     pageWordBoxesByPage = if (changedDoc) emptyMap() else rs.pageWordBoxesByPage,
+                    reflowPages = if (changedDoc) cachedReflow else rs.reflowPages,
+                    reflowExtractingPages = if (changedDoc) emptySet() else rs.reflowExtractingPages,
                     translatedPages = if (changedDoc) cachedTrans else rs.translatedPages,
                     translatedOverlayBlocks = if (changedDoc) cachedOverlays else rs.translatedOverlayBlocks,
                     isWholeViewTranslated = if (changedDoc) false else rs.isWholeViewTranslated,
                     selectedWordBox = null,
-                    selectedWordPageIndex = null
+                    selectedWordPageIndex = null,
+                    searchQuery = if (changedDoc) "" else rs.searchQuery,
+                    searchMatches = if (changedDoc) emptyList() else rs.searchMatches,
+                    currentSearchMatchIndex = if (changedDoc) 0 else rs.currentSearchMatchIndex,
+                    isSearchingDocument = if (changedDoc) false else rs.isSearchingDocument
                 )
+            }
+            if (changedDoc) {
+                documentSearchJob?.cancel()
             }
             _currentDestination.value = MainDestination.READER
             _readerState.update {
@@ -678,6 +719,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 ensurePageTranslated(clamped)
                 if (clamped + 1 < doc.pageCount) ensurePageTranslated(clamped + 1)
             }
+            if (_readerState.value.isReflowMode) {
+                ensurePageReflowText(clamped)
+                if (clamped + 1 < doc.pageCount) ensurePageReflowText(clamped + 1)
+            }
         }
     }
 
@@ -691,6 +736,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         if (_readerState.value.isWholeViewTranslated) {
             ensurePageTranslated(clamped)
             if (clamped + 1 < doc.pageCount) ensurePageTranslated(clamped + 1)
+        }
+        if (_readerState.value.isReflowMode) {
+            ensurePageReflowText(clamped)
+            if (clamped + 1 < doc.pageCount) ensurePageReflowText(clamped + 1)
         }
         viewModelScope.launch {
             if (doc.currentPage != clamped) {
@@ -899,6 +948,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun onPdfPageTap(pageIndex: Int, xNorm: Float, yNorm: Float) {
         viewModelScope.launch {
             val rs = _readerState.value
+            if (_wordLookup.value != null) {
+                dismissWordLookup()
+                return@launch
+            }
             if (rs.showWordActionMenu) {
                 _readerState.update {
                     it.copy(
@@ -1216,7 +1269,451 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleReflowMode() {
-        _readerState.update { it.copy(isReflowMode = !it.isReflowMode) }
+        val enteringReflow = !_readerState.value.isReflowMode
+        _readerState.update {
+            it.copy(
+                isReflowMode = enteringReflow,
+                isWholeViewTranslated = if (enteringReflow) false else it.isWholeViewTranslated,
+                activeTool = if (enteringReflow) EditorToolMode.NONE else it.activeTool
+            )
+        }
+        if (enteringReflow) {
+            val docId = _readerState.value.activeDocId ?: return
+            val doc = allDocuments.value.firstOrNull { it.id == docId } ?: return
+            val pageIdx = doc.currentPage.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+            ensurePageReflowText(pageIdx)
+            if (pageIdx + 1 < doc.pageCount) ensurePageReflowText(pageIdx + 1)
+        }
+    }
+
+    fun ensurePageReflowText(pageIndex: Int) {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return
+        val doc = allDocuments.value.firstOrNull { it.id == docId } ?: return
+        val safePageCount = doc.pageCount.coerceAtLeast(1)
+        if (pageIndex !in 0 until safePageCount) return
+
+        // Fast-path: in-memory cache
+        val cached = reflowPageCache[docId]?.get(pageIndex)
+        if (cached != null) {
+            if (!rs.reflowPages.containsKey(pageIndex)) {
+                _readerState.update { state ->
+                    state.copy(reflowPages = state.reflowPages + (pageIndex to cached))
+                }
+            }
+            return
+        }
+
+        // Fast-path: non-PDF text documents already have parsedTextPages
+        if (doc.format != DocFormat.PDF.name) {
+            val raw = rs.parsedTextPages.getOrNull(pageIndex)
+                ?: extractTextForSpecificPage(doc.extractedTextCache, pageIndex)
+            val blocks = reconstructReflowBlocksFromPlainText(raw)
+            reflowPageCache.getOrPut(docId) { mutableMapOf() }[pageIndex] = blocks
+            _readerState.update { state ->
+                state.copy(reflowPages = state.reflowPages + (pageIndex to blocks))
+            }
+            return
+        }
+
+        val key = docId to pageIndex
+        if (!extractingReflowKeys.add(key)) return
+
+        _readerState.update { state ->
+            state.copy(reflowExtractingPages = state.reflowExtractingPages + pageIndex)
+        }
+
+        viewModelScope.launch {
+            try {
+                val freshDoc = repository.getDocumentById(docId) ?: doc
+                val marker = "--- Page ${pageIndex + 1} ---"
+                val hasMarkerInCache = freshDoc.extractedTextCache.contains(marker)
+                val cachedPagePlain = if (hasMarkerInCache) {
+                    extractTextForSpecificPage(freshDoc.extractedTextCache, pageIndex)
+                } else ""
+
+                val pdfFile = PdfCoreEngine.getCleanSourcePdfFile(appContext, freshDoc)
+                var bmp = _readerState.value.pageBitmaps[pageIndex]
+                if (bmp == null) {
+                    bmp = PdfCoreEngine.renderPdfPage(pdfFile, pageIndex, targetWidthPx = 1280)
+                }
+
+                var detectedLines = if (bmp != null) {
+                    PdfCoreEngine.detectTextLineBlocks(bmp)
+                } else emptyList()
+
+                if (detectedLines.isEmpty() && pdfFile.exists()) {
+                    val boosted = PdfCoreEngine.renderPdfPage(
+                        file = pdfFile,
+                        pageIndex = pageIndex,
+                        targetWidthPx = 1440,
+                        contrastBooster = true
+                    )
+                    if (boosted != null) {
+                        detectedLines = PdfCoreEngine.detectTextLineBlocks(boosted)
+                    }
+                }
+
+                val blocks = if (detectedLines.isNotEmpty()) {
+                    reconstructReflowBlocksFromLines(detectedLines)
+                } else if (cachedPagePlain.isNotBlank()) {
+                    reconstructReflowBlocksFromPlainText(cachedPagePlain)
+                } else {
+                    emptyList()
+                }
+
+                // Persist extracted text back into Room cache for instant search & Read Aloud
+                if (blocks.isNotEmpty() && !hasMarkerInCache) {
+                    val joinedText = blocks.joinToString("\n\n") { it.text }
+                    val updatedCache = (freshDoc.extractedTextCache + "\n\n$marker\n$joinedText").trim()
+                    repository.updateExtractedText(docId, updatedCache)
+                }
+
+                reflowPageCache.getOrPut(docId) { mutableMapOf() }[pageIndex] = blocks
+                if (_readerState.value.activeDocId == docId) {
+                    val joinedForCurrent = if (pageIndex == freshDoc.currentPage && blocks.isNotEmpty()) {
+                        blocks.joinToString("\n\n") { it.text }
+                    } else null
+                    _readerState.update { state ->
+                        state.copy(
+                            reflowPages = state.reflowPages + (pageIndex to blocks),
+                            reflowExtractingPages = state.reflowExtractingPages - pageIndex,
+                            currentPageText = joinedForCurrent ?: state.currentPageText
+                        )
+                    }
+                }
+            } finally {
+                extractingReflowKeys.remove(key)
+                _readerState.update { state ->
+                    state.copy(reflowExtractingPages = state.reflowExtractingPages - pageIndex)
+                }
+            }
+        }
+    }
+
+    private fun reconstructReflowBlocksFromLines(lines: List<TranslatedTextBlock>): List<ReflowParagraphBlock> {
+        val cleaned = lines
+            .map { it.copy(originalText = it.originalText.replace(Regex("\\s+"), " ").trim()) }
+            .filter { it.originalText.isNotBlank() }
+        if (cleaned.isEmpty()) return emptyList()
+
+        val sorted = cleaned.sortedWith(compareBy<TranslatedTextBlock>({ it.topNorm }, { it.leftNorm }))
+        val heights = sorted.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
+        val medianHeight = heights[heights.size / 2]
+
+        val result = mutableListOf<ReflowParagraphBlock>()
+        val paraBuilder = StringBuilder()
+        var currentIsHeading = false
+        var prevLine: TranslatedTextBlock? = null
+
+        fun flushParagraph() {
+            val text = paraBuilder.toString().replace(Regex("\\s+"), " ").trim()
+            if (text.isNotBlank()) {
+                result.add(ReflowParagraphBlock(text = text, isHeading = currentIsHeading))
+            }
+            paraBuilder.clear()
+            currentIsHeading = false
+        }
+
+        val bulletRegex = Regex("^([•●▪◦\\-*]|\\d+[.)]|[a-zA-Z][.)])\\s+")
+
+        for (line in sorted) {
+            val lineHeight = (line.bottomNorm - line.topNorm).coerceAtLeast(0.008f)
+            val text = line.originalText
+            val looksLikeHeading = (lineHeight >= medianHeight * 1.24f && text.length <= 120) ||
+                (text.length in 3..68 &&
+                    text == text.uppercase() &&
+                    text.any { it.isLetter() } &&
+                    !text.endsWith("."))
+            val looksLikeBullet = bulletRegex.containsMatchIn(text)
+
+            val prev = prevLine
+            if (prev == null) {
+                paraBuilder.append(text)
+                currentIsHeading = looksLikeHeading
+            } else {
+                val verticalGap = line.topNorm - prev.bottomNorm
+                val prevWidth = (prev.rightNorm - prev.leftNorm).coerceAtLeast(0.01f)
+                val prevEndedSentence = prev.originalText.endsWith(".") ||
+                    prev.originalText.endsWith("?") ||
+                    prev.originalText.endsWith("!") ||
+                    prev.originalText.endsWith(":") ||
+                    prev.originalText.endsWith("।")
+                val significantGap = verticalGap > medianHeight * 0.95f
+                val indentedStart = (line.leftNorm - prev.leftNorm) > 0.035f && prevEndedSentence
+                val shortPrevLineBreak = prevWidth < 0.56f && prevEndedSentence && verticalGap > medianHeight * 0.25f
+
+                val startNewPara = significantGap ||
+                    looksLikeHeading ||
+                    currentIsHeading ||
+                    looksLikeBullet ||
+                    indentedStart ||
+                    shortPrevLineBreak
+
+                if (startNewPara) {
+                    flushParagraph()
+                    paraBuilder.append(text)
+                    currentIsHeading = looksLikeHeading
+                } else {
+                    val curStr = paraBuilder.toString()
+                    if (curStr.endsWith("-") && curStr.length >= 2 && curStr[curStr.length - 2].isLetter() &&
+                        text.firstOrNull()?.isLowerCase() == true
+                    ) {
+                        // De-hyphenate wrapped English word across PDF line breaks
+                        paraBuilder.deleteCharAt(paraBuilder.length - 1)
+                        paraBuilder.append(text)
+                    } else {
+                        paraBuilder.append(' ')
+                        paraBuilder.append(text)
+                    }
+                }
+            }
+            prevLine = line
+        }
+        flushParagraph()
+        return result
+    }
+
+    private fun reconstructReflowBlocksFromPlainText(raw: String): List<ReflowParagraphBlock> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(Regex("\\n\\s*\\n+"))
+            .map { chunk ->
+                chunk.lines()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .fold(StringBuilder()) { sb, line ->
+                        if (sb.isEmpty()) {
+                            sb.append(line)
+                        } else if (sb.endsWith("-") && sb.length >= 2 && sb[sb.length - 2].isLetter() &&
+                            line.firstOrNull()?.isLowerCase() == true
+                        ) {
+                            sb.deleteCharAt(sb.length - 1)
+                            sb.append(line)
+                        } else {
+                            sb.append(' ').append(line)
+                        }
+                        sb
+                    }.toString().trim()
+            }
+            .filter { it.isNotBlank() }
+            .map { text ->
+                val isHeading = text.length in 3..72 &&
+                    !text.endsWith(".") &&
+                    !text.endsWith(",") &&
+                    (text == text.uppercase() || text.startsWith("Chapter ", ignoreCase = true))
+                ReflowParagraphBlock(text = text, isHeading = isHeading)
+            }
+    }
+
+    private var documentSearchJob: Job? = null
+
+    fun clearDocumentSearch() {
+        documentSearchJob?.cancel()
+        _readerState.update {
+            it.copy(
+                searchQuery = "",
+                searchMatches = emptyList(),
+                currentSearchMatchIndex = 0,
+                isSearchingDocument = false
+            )
+        }
+    }
+
+    fun stepDocumentSearchMatch(delta: Int): Int? {
+        val matches = _readerState.value.searchMatches
+        if (matches.isEmpty()) return null
+        val cur = _readerState.value.currentSearchMatchIndex.coerceIn(0, matches.lastIndex)
+        val next = ((cur + delta) % matches.size + matches.size) % matches.size
+        _readerState.update { it.copy(currentSearchMatchIndex = next) }
+        val targetPage = matches[next].pageIndex
+        goToPage(targetPage)
+        return targetPage
+    }
+
+    fun searchInActiveDocument(rawQuery: String) {
+        val query = rawQuery.trim()
+        documentSearchJob?.cancel()
+        if (query.isBlank()) {
+            _readerState.update {
+                it.copy(
+                    searchQuery = rawQuery,
+                    searchMatches = emptyList(),
+                    currentSearchMatchIndex = 0,
+                    isSearchingDocument = false
+                )
+            }
+            return
+        }
+
+        _readerState.update {
+            it.copy(
+                searchQuery = rawQuery,
+                searchMatches = emptyList(),
+                currentSearchMatchIndex = 0,
+                isSearchingDocument = true
+            )
+        }
+
+        documentSearchJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(180L)
+            val docId = _readerState.value.activeDocId ?: run {
+                _readerState.update { it.copy(isSearchingDocument = false) }
+                return@launch
+            }
+            val doc = repository.getDocumentById(docId) ?: run {
+                _readerState.update { it.copy(isSearchingDocument = false) }
+                return@launch
+            }
+            val totalPages = doc.pageCount.coerceAtLeast(1)
+            val startPage = doc.currentPage.coerceIn(0, totalPages - 1)
+            val isPdf = doc.format == DocFormat.PDF.name
+            val pdfFile = if (isPdf) PdfCoreEngine.getCleanSourcePdfFile(appContext, doc) else null
+            val queryTokens = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (queryTokens.isEmpty()) {
+                _readerState.update { it.copy(isSearchingDocument = false) }
+                return@launch
+            }
+
+            // Scan active page first for instant highlighting, then scan all other pages in order
+            val scanOrder = buildList {
+                add(startPage)
+                for (p in 0 until totalPages) {
+                    if (p != startPage) add(p)
+                }
+            }
+
+            val foundMatches = mutableListOf<PdfSearchMatch>()
+            var jumpedToFirst = false
+
+            for (pageIdx in scanOrder) {
+                if (_readerState.value.activeDocId != docId || _readerState.value.searchQuery.trim() != query) {
+                    return@launch
+                }
+
+                val pageMatches = withContext(Dispatchers.IO) {
+                    if (isPdf && pdfFile != null) {
+                        val cacheKey = docId to pageIdx
+                        var boxes = wordBoxCache[cacheKey]
+                        if (boxes == null) {
+                            val existingBmp = _readerState.value.pageBitmaps[pageIdx]
+                                ?: if (pageIdx == startPage) _readerState.value.currentPageBitmap else null
+                            val bmp = existingBmp ?: PdfCoreEngine.renderPdfPage(
+                                file = pdfFile,
+                                pageIndex = pageIdx,
+                                targetWidthPx = 960
+                            )
+                            boxes = if (bmp != null) PdfCoreEngine.detectWordBoundingBoxes(bmp) else emptyList()
+                            wordBoxCache[cacheKey] = boxes
+                            if (boxes.isNotEmpty()) {
+                                _readerState.update { rs ->
+                                    if (rs.activeDocId == docId) {
+                                        rs.copy(pageWordBoxesByPage = rs.pageWordBoxesByPage + (pageIdx to boxes))
+                                    } else rs
+                                }
+                            }
+                        }
+                        findWordBoxMatchesOnPage(pageIdx, boxes, queryTokens)
+                    } else {
+                        val pageText = extractTextForSpecificPage(doc.extractedTextCache, pageIdx)
+                            .ifBlank { _readerState.value.parsedTextPages.getOrNull(pageIdx).orEmpty() }
+                        if (pageText.contains(query, ignoreCase = true)) {
+                            listOf(PdfSearchMatch(pageIndex = pageIdx, box = null, matchedText = query))
+                        } else emptyList()
+                    }
+                }
+
+                if (pageMatches.isNotEmpty()) {
+                    foundMatches.addAll(pageMatches)
+                    val sorted = foundMatches.sortedWith(
+                        compareBy<PdfSearchMatch>(
+                            { it.pageIndex },
+                            { it.box?.topNorm ?: 0f },
+                            { it.box?.leftNorm ?: 0f }
+                        )
+                    )
+                    val preferredIdx = if (!jumpedToFirst) {
+                        val onStart = sorted.indexOfFirst { it.pageIndex == startPage }
+                        if (onStart >= 0) onStart else 0
+                    } else {
+                        _readerState.value.currentSearchMatchIndex.coerceIn(0, sorted.lastIndex)
+                    }
+                    _readerState.update {
+                        it.copy(
+                            searchMatches = sorted,
+                            currentSearchMatchIndex = preferredIdx
+                        )
+                    }
+                    if (!jumpedToFirst) {
+                        jumpedToFirst = true
+                        val firstPage = sorted[preferredIdx].pageIndex
+                        if (firstPage != startPage) {
+                            goToPage(firstPage)
+                        }
+                    }
+                }
+            }
+
+            _readerState.update { it.copy(isSearchingDocument = false) }
+        }
+    }
+
+    private fun findWordBoxMatchesOnPage(
+        pageIndex: Int,
+        rawBoxes: List<WordBoundingBox>,
+        queryTokens: List<String>
+    ): List<PdfSearchMatch> {
+        if (rawBoxes.isEmpty() || queryTokens.isEmpty()) return emptyList()
+        val ordered = rawBoxes.sortedWith(
+            compareBy<WordBoundingBox>(
+                { ((it.topNorm + it.bottomNorm) * 0.5f * 45f).toInt() },
+                { it.leftNorm }
+            )
+        )
+        val out = mutableListOf<PdfSearchMatch>()
+        if (queryTokens.size == 1) {
+            val needle = queryTokens.first()
+            val cleanNeedle = needle.replace(Regex("[^\\p{L}\\p{N}]"), "")
+            ordered.forEach { wb ->
+                val rawLower = wb.word.lowercase()
+                val cleanWord = rawLower.replace(Regex("[^\\p{L}\\p{N}]"), "")
+                val matched = rawLower.contains(needle) ||
+                    (cleanNeedle.isNotEmpty() && cleanWord.contains(cleanNeedle))
+                if (matched) {
+                    out.add(PdfSearchMatch(pageIndex = pageIndex, box = wb, matchedText = wb.word))
+                }
+            }
+        } else {
+            val cleanNeedles = queryTokens.map { it.replace(Regex("[^\\p{L}\\p{N}]"), "") }
+            val n = queryTokens.size
+            for (i in 0..(ordered.size - n)) {
+                var allMatch = true
+                for (k in 0 until n) {
+                    val wb = ordered[i + k]
+                    val rawLower = wb.word.lowercase()
+                    val cleanWord = rawLower.replace(Regex("[^\\p{L}\\p{N}]"), "")
+                    val needle = queryTokens[k]
+                    val cleanNeedle = cleanNeedles[k]
+                    val ok = rawLower.contains(needle) ||
+                        (cleanNeedle.isNotEmpty() && cleanWord.contains(cleanNeedle))
+                    if (!ok) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) {
+                    val slice = ordered.subList(i, i + n)
+                    val unionBox = WordBoundingBox(
+                        word = slice.joinToString(" ") { it.word },
+                        leftNorm = slice.minOf { it.leftNorm },
+                        topNorm = slice.minOf { it.topNorm },
+                        rightNorm = slice.maxOf { it.rightNorm },
+                        bottomNorm = slice.maxOf { it.bottomNorm }
+                    )
+                    out.add(PdfSearchMatch(pageIndex = pageIndex, box = unionBox, matchedText = unionBox.word))
+                }
+            }
+        }
+        return out
     }
 
     fun toggleAutoScroll() {
@@ -2639,6 +3136,20 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
+            val wordBoxes = if (bmp != null) {
+                val cacheKey = docId to pageIdx
+                wordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp).also { detectedWords ->
+                    wordBoxCache[cacheKey] = detectedWords
+                    if (detectedWords.isNotEmpty()) {
+                        _readerState.update { rs ->
+                            if (rs.activeDocId == docId) {
+                                rs.copy(pageWordBoxesByPage = rs.pageWordBoxesByPage + (pageIdx to detectedWords))
+                            } else rs
+                        }
+                    }
+                }
+            } else emptyList()
+
             val s = settings.value
             val coverArtwork = _readerState.value.pageBitmaps[0] ?: bmp
             audiobookController.startDocumentReading(
@@ -2649,6 +3160,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 docId = docId,
                 pageIndex = pageIdx,
                 pageLineBlocks = lineBlocks,
+                pageWordBoxes = wordBoxes,
                 coverBitmap = coverArtwork
             ) {
                 if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
@@ -2763,6 +3275,20 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            val wordBoxes = if (bmp != null) {
+                val cacheKey = docId to pageIdx
+                wordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp).also { detectedWords ->
+                    wordBoxCache[cacheKey] = detectedWords
+                    if (detectedWords.isNotEmpty()) {
+                        _readerState.update { rs ->
+                            if (rs.activeDocId == docId) {
+                                rs.copy(pageWordBoxesByPage = rs.pageWordBoxesByPage + (pageIdx to detectedWords))
+                            } else rs
+                        }
+                    }
+                }
+            } else emptyList()
+
             val s = settings.value
             val coverArtwork = _readerState.value.pageBitmaps[0] ?: bmp
             audiobookController.startDocumentReading(
@@ -2773,6 +3299,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 docId = docId,
                 pageIndex = pageIdx,
                 pageLineBlocks = remainingBlocks,
+                pageWordBoxes = wordBoxes,
                 coverBitmap = coverArtwork
             ) {
                 if (settings.value.autoPageTurnOnAudio && pageIdx + 1 < doc.pageCount) {
@@ -2864,7 +3391,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Local Device Directory Folder Import (Zero-Permission SAF OpenDocumentTree) ---
 
-    fun importFolderFromTreeUri(treeUri: Uri) {
+    fun importFolderFromTreeUri(treeUri: Uri, addAsTab: Boolean = false) {
         viewModelScope.launch {
             _isToolBusy.value = true
             try {
@@ -2918,13 +3445,26 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                         importedCount++
                     }
                 }
-                settingsRepo.setFolderPinned(folderName, true)
-                _libraryFilter.value = LibraryFilter.FOLDERS
-                _selectedFolder.value = folderName
-                emitMessage(
-                    if (importedCount > 0) "Added folder \"$folderName\" ($importedCount files)"
-                    else "Folder \"$folderName\" linked (no new supported files found)."
-                )
+                if (addAsTab) {
+                    settingsRepo.addFolderTab(folderName)
+                    _activeFolderTab.value = folderName
+                    _selectedFolder.value = null
+                    _libraryFilter.value = LibraryFilter.CUSTOM_FOLDER_TAB
+                    emitMessage(
+                        if (importedCount > 0) "Added \"$folderName\" tab ($importedCount files)"
+                        else "Added \"$folderName\" folder tab"
+                    )
+                } else {
+                    if (importedCount == 0) {
+                        settingsRepo.setFolderPinned(folderName, true)
+                    }
+                    _libraryFilter.value = LibraryFilter.FOLDERS
+                    _selectedFolder.value = folderName
+                    emitMessage(
+                        if (importedCount > 0) "Added folder \"$folderName\" ($importedCount files)"
+                        else "Folder \"$folderName\" linked (no new supported files found)."
+                    )
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Folder import failed", e)
                 emitMessage("Could not import folder: ${e.localizedMessage ?: "unknown error"}")
@@ -2934,13 +3474,50 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Folder Pin on Home & Android Home Screen Folder Shortcut ---
+    // --- Folder Pin, Folder Star, Custom Folder Tabs & Android Home Screen Folder Shortcut ---
 
     fun togglePinFolder(folderName: String) {
         viewModelScope.launch {
             val wasPinned = folderName in settings.value.pinnedFolders
             settingsRepo.togglePinnedFolder(folderName)
-            emitMessage(if (wasPinned) "Unpinned \"$folderName\"" else "Pinned \"$folderName\" to Home")
+            emitMessage(if (wasPinned) "Unpinned \"$folderName\"" else "Pinned \"$folderName\"")
+        }
+    }
+
+    fun toggleStarFolder(folderName: String) {
+        viewModelScope.launch {
+            val wasStarred = folderName in settings.value.starredFolders
+            settingsRepo.toggleStarredFolder(folderName)
+            emitMessage(if (wasStarred) "Removed \"$folderName\" from Starred" else "Starred \"$folderName\"")
+        }
+    }
+
+    fun togglePinDocument(doc: DocumentEntity) {
+        viewModelScope.launch {
+            val wasPinned = doc.id.toString() in settings.value.pinnedDocumentIds
+            settingsRepo.togglePinnedDocument(doc.id)
+            emitMessage(if (wasPinned) "Unpinned \"${doc.title}\"" else "Pinned \"${doc.title}\"")
+        }
+    }
+
+    fun addFolderTab(folderName: String) {
+        viewModelScope.launch {
+            settingsRepo.addFolderTab(folderName)
+            _activeFolderTab.value = folderName
+            _selectedFolder.value = null
+            _libraryFilter.value = LibraryFilter.CUSTOM_FOLDER_TAB
+            emitMessage("Added \"$folderName\" as tab")
+        }
+    }
+
+    fun removeFolderTab(folderName: String) {
+        viewModelScope.launch {
+            settingsRepo.removeFolderTab(folderName)
+            if (_activeFolderTab.value == folderName) {
+                _activeFolderTab.value = null
+                _libraryFilter.value = LibraryFilter.FOLDERS
+            }
+            emitMessage("Removed \"$folderName\" tab")
         }
     }
 
@@ -2958,6 +3535,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val docsInFolder = repository.getAllDocumentsSnapshot().filter { it.folderName == folderName }
             docsInFolder.forEach { doc ->
                 closeReaderTab(doc.id)
+                settingsRepo.removePinnedDocument(doc.id)
                 File(doc.filePath).delete()
                 PdfCoreEngine.getOriginalBackupFile(appContext, doc.id).delete()
                 repository.deleteDocument(doc.id)
@@ -2965,6 +3543,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.removeFolderMetadata(folderName)
             if (_selectedFolder.value == folderName) {
                 _selectedFolder.value = null
+            }
+            if (_activeFolderTab.value == folderName) {
+                _activeFolderTab.value = null
+                _libraryFilter.value = LibraryFilter.FOLDERS
             }
             emitMessage("Removed folder \"$folderName\"")
         }
@@ -3752,6 +4334,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteDocument(doc: DocumentEntity) {
         viewModelScope.launch {
             closeReaderTab(doc.id)
+            settingsRepo.removePinnedDocument(doc.id)
             File(doc.filePath).delete()
             PdfCoreEngine.getOriginalBackupFile(appContext, doc.id).delete()
             repository.deleteDocument(doc.id)
@@ -3809,6 +4392,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun setTapToTurn(enabled: Boolean) = viewModelScope.launch { settingsRepo.setTapToTurn(enabled) }
     fun setReflowFontSize(sp: Int) = viewModelScope.launch { settingsRepo.setReflowFontSize(sp) }
+    fun setReflowLineSpacing(multiplier: Float) = viewModelScope.launch { settingsRepo.setReflowLineSpacing(multiplier) }
+    fun setReflowUseSerif(useSerif: Boolean) = viewModelScope.launch { settingsRepo.setReflowUseSerif(useSerif) }
     fun setAutoCrop(enabled: Boolean) = viewModelScope.launch {
         settingsRepo.setAutoCrop(enabled)
         reloadCurrentPageRendering()
@@ -3834,6 +4419,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun setShowTranslateButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowTranslateButton(visible) }
+    fun setShowReflowButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowReflowButton(visible) }
     fun setShowFullScreenButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowFullScreenButton(visible) }
     fun setShowVocabButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowVocabButton(visible) }
     fun setShowReadAloudButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowReadAloudButton(visible) }
