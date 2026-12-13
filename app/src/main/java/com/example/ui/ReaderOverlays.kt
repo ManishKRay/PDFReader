@@ -21,12 +21,19 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -40,13 +47,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Abc
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FormatLineSpacing
@@ -54,12 +64,15 @@ import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.ViewStream
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -711,18 +724,31 @@ internal fun DualPdfPickerDialog(
 }
 
 /**
- * Floating Adobe-inspired Word Selection Action Menu shown when a word is selected
- * (long-pressed) on a PDF page. Uses FolioPDF's crisp solid 8dp dialog surface.
+ * Floating Adobe-inspired Word Selection Action Menu shown when text is selected
+ * (long-pressed) on a PDF page. Supports fine-tuning the selection range (increase/decrease
+ * from start or end, or expand to full sentence), copying, searching on web, marking up,
+ * reading aloud, and defining.
  */
 @Composable
 internal fun PdfWordSelectionActionMenu(
     selectedWord: String,
+    selectedWordCount: Int = 1,
+    canExpandStart: Boolean = false,
+    canShrinkStart: Boolean = false,
+    canShrinkEnd: Boolean = false,
+    canExpandEnd: Boolean = false,
+    onExpandStart: () -> Unit = {},
+    onShrinkStart: () -> Unit = {},
+    onShrinkEnd: () -> Unit = {},
+    onExpandEnd: () -> Unit = {},
+    onExpandToSentence: () -> Unit = {},
     onComment: () -> Unit,
     onHighlight: () -> Unit,
     onUnderline: () -> Unit,
     onStrikethrough: () -> Unit,
     onEditText: () -> Unit,
     onCopyText: () -> Unit,
+    onSearchOnWeb: () -> Unit,
     onReadAloudFromWord: () -> Unit,
     onDefine: () -> Unit,
     onDismiss: () -> Unit,
@@ -730,7 +756,7 @@ internal fun PdfWordSelectionActionMenu(
 ) {
     Surface(
         modifier = modifier
-            .width(236.dp)
+            .width(268.dp)
             .testTag("pdf_word_action_menu"),
         shape = FolioDialogShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -740,12 +766,13 @@ internal fun PdfWordSelectionActionMenu(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Selected word pill header + quick dismiss
+            // Selected text preview + sentence expand pill + close
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 2.dp)
+                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 4.dp)
             ) {
                 Text(
                     text = "“$selectedWord”",
@@ -756,6 +783,22 @@ internal fun PdfWordSelectionActionMenu(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (canExpandStart || canExpandEnd) {
+                    Surface(
+                        onClick = onExpandToSentence,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        contentColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("word_menu_sentence_button")
+                    ) {
+                        Text(
+                            text = if (selectedWordCount > 1) "${selectedWordCount}w · Line+" else "Sentence",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier.size(30.dp).testTag("word_menu_dismiss_button")
@@ -769,11 +812,74 @@ internal fun PdfWordSelectionActionMenu(
                 }
             }
 
+            // Increase / Decrease selection controls (works alongside dragging the blue handles on the page)
+            if (canExpandStart || canShrinkStart || canShrinkEnd || canExpandEnd) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    // Left/Start adjustment: + adds previous word, − removes first word
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Start",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        SelectionStepPill(
+                            icon = Icons.Default.Add,
+                            contentDescription = "Expand selection left",
+                            enabled = canExpandStart,
+                            onClick = onExpandStart,
+                            testTag = "word_sel_expand_start"
+                        )
+                        SelectionStepPill(
+                            icon = Icons.Default.Remove,
+                            contentDescription = "Shrink selection from left",
+                            enabled = canShrinkStart,
+                            onClick = onShrinkStart,
+                            testTag = "word_sel_shrink_start"
+                        )
+                    }
+                    // Right/End adjustment: − removes last word, + adds next word
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "End",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        SelectionStepPill(
+                            icon = Icons.Default.Remove,
+                            contentDescription = "Shrink selection from right",
+                            enabled = canShrinkEnd,
+                            onClick = onShrinkEnd,
+                            testTag = "word_sel_shrink_end"
+                        )
+                        SelectionStepPill(
+                            icon = Icons.Default.Add,
+                            contentDescription = "Expand selection right",
+                            enabled = canExpandEnd,
+                            onClick = onExpandEnd,
+                            testTag = "word_sel_expand_end"
+                        )
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+
             // Quick markup toolbar row: Comment, Highlight, Underline, Strikethrough
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -794,7 +900,7 @@ internal fun PdfWordSelectionActionMenu(
                 ) {
                     Icon(
                         Icons.Default.BorderColor,
-                        contentDescription = "Highlight word",
+                        contentDescription = "Highlight text",
                         tint = Color(0xFFFACC15),
                         modifier = Modifier.size(20.dp)
                     )
@@ -805,7 +911,7 @@ internal fun PdfWordSelectionActionMenu(
                 ) {
                     Icon(
                         Icons.Default.FormatUnderlined,
-                        contentDescription = "Underline word",
+                        contentDescription = "Underline text",
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp)
                     )
@@ -816,7 +922,7 @@ internal fun PdfWordSelectionActionMenu(
                 ) {
                     Icon(
                         Icons.Default.FormatStrikethrough,
-                        contentDescription = "Strikethrough word",
+                        contentDescription = "Strikethrough text",
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp)
                     )
@@ -825,7 +931,7 @@ internal fun PdfWordSelectionActionMenu(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Action List: Edit text, Copy text, Read aloud (starting from this word), Define
+            // Action List: Edit text, Copy text, Search on web, Read aloud, Define
             WordActionMenuRow(
                 icon = Icons.Default.Edit,
                 label = "Edit text",
@@ -837,6 +943,15 @@ internal fun PdfWordSelectionActionMenu(
                 label = "Copy text",
                 onClick = onCopyText,
                 testTag = "word_menu_copy_text"
+            )
+            WordActionMenuRow(
+                icon = Icons.Default.Search,
+                label = "Search on web",
+                iconTint = MaterialTheme.colorScheme.primary,
+                textColor = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+                onClick = onSearchOnWeb,
+                testTag = "word_menu_search_web"
             )
             WordActionMenuRow(
                 icon = Icons.Default.Headphones,
@@ -855,6 +970,150 @@ internal fun PdfWordSelectionActionMenu(
                 testTag = "word_menu_define"
             )
             Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun SelectionStepPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = if (enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        contentColor = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+        modifier = Modifier
+            .size(30.dp)
+            .testTag(testTag)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Transparent-backed Adobe-style bottom comment composer bar.
+ * Leaves the PDF completely unobstructed above the bar (no dimmed modal dialog backdrop),
+ * while showing the live comment pin directly on the page.
+ */
+@Composable
+internal fun AdobeCommentComposerBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    isEditingExisting: Boolean,
+    onSubmit: () -> Unit,
+    onDelete: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .imePadding()
+            .navigationBarsPadding()
+            .testTag("adobe_comment_composer_bar"),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 16.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (value.isNotBlank()) onSubmit()
+                    }
+                ),
+                minLines = 2,
+                maxLines = 5,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .testTag("adobe_comment_input"),
+                decorationBox = { inner ->
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        if (value.isEmpty()) {
+                            Text(
+                                text = "Add a comment…",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        inner()
+                    }
+                }
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(40.dp).testTag("adobe_comment_close_button")
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Cancel comment",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                if (isEditingExisting && onDelete != null) {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(40.dp).testTag("adobe_comment_delete_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Delete comment",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(
+                    enabled = value.isNotBlank(),
+                    onClick = onSubmit,
+                    modifier = Modifier.size(44.dp).testTag("adobe_comment_send_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = if (isEditingExisting) "Save comment" else "Post comment",
+                        tint = if (value.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
         }
     }
 }

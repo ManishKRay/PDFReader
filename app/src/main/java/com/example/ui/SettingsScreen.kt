@@ -71,6 +71,7 @@ fun SettingsScreen(
     onSetShowReadAloudButton: (Boolean) -> Unit = {},
     onSetShowViewSettingsButton: (Boolean) -> Unit = {},
     onSetShowSearchButton: (Boolean) -> Unit = {},
+    onSetShowBookmarksButton: (Boolean) -> Unit = {},
     onSetDefaultZoom: (Float) -> Unit = {},
     onSetMaxZoom: (Float) -> Unit = {},
     onSetShowZoomIndicator: (Boolean) -> Unit = {},
@@ -326,6 +327,14 @@ fun SettingsScreen(
                     checked = settings.showSearchButton,
                     testTag = "settings_show_search_btn",
                     onCheckedChange = onSetShowSearchButton
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsSwitchRow(
+                    title = "Bookmarks button",
+                    subtitle = "Show floating Bookmarks edge tab & fullscreen button",
+                    checked = settings.showBookmarksButton,
+                    testTag = "settings_show_bookmarks_btn",
+                    onCheckedChange = onSetShowBookmarksButton
                 )
             }
         }

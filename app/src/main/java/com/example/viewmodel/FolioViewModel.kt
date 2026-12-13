@@ -186,6 +186,9 @@ data class ReaderUiState(
     val pageWordBoxesByPage: Map<Int, List<WordBoundingBox>> = emptyMap(),
     val selectedWordBox: WordBoundingBox? = null,
     val selectedWordPageIndex: Int? = null,
+    val selectedPageWords: List<WordBoundingBox> = emptyList(),
+    val selectedWordStartIndex: Int? = null,
+    val selectedWordEndIndex: Int? = null,
     val showWordActionMenu: Boolean = false,
     val searchQuery: String = "",
     val searchMatches: List<PdfSearchMatch> = emptyList(),
@@ -202,7 +205,32 @@ data class ReaderUiState(
     val showSaveEditPrompt: Boolean = false,
     val isSavingPdfChanges: Boolean = false,
     val driveSyncBadgeText: String = ""
-)
+) {
+    val selectedWordBoxes: List<WordBoundingBox>
+        get() {
+            val s = selectedWordStartIndex
+            val e = selectedWordEndIndex
+            if (s != null && e != null && selectedPageWords.isNotEmpty()) {
+                val lo = minOf(s, e).coerceIn(0, selectedPageWords.lastIndex)
+                val hi = maxOf(s, e).coerceIn(0, selectedPageWords.lastIndex)
+                return selectedPageWords.subList(lo, hi + 1)
+            }
+            return listOfNotNull(selectedWordBox)
+        }
+
+    val selectedWordLineBoxes: List<WordBoundingBox>
+        get() = PdfCoreEngine.mergeWordsIntoLineBoxes(selectedWordBoxes)
+
+    val selectedWordText: String
+        get() {
+            val lines = selectedWordLineBoxes
+            if (lines.isNotEmpty()) {
+                val joined = lines.map { it.word.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+                if (joined.isNotBlank()) return joined
+            }
+            return selectedWordBox?.word.orEmpty()
+        }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FolioViewModel(application: Application) : AndroidViewModel(application) {
@@ -497,7 +525,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     activeTool = EditorToolMode.NONE,
                     pageBitmaps = emptyMap(),
                     selectedWordBox = null,
-                    selectedWordPageIndex = null
+                    selectedWordPageIndex = null,
+                    selectedPageWords = emptyList(),
+                    selectedWordStartIndex = null,
+                    selectedWordEndIndex = null,
+                    showWordActionMenu = false
                 )
             }
             _currentDestination.value = MainDestination.READER
@@ -536,6 +568,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     isWholeViewTranslated = if (changedDoc) false else rs.isWholeViewTranslated,
                     selectedWordBox = null,
                     selectedWordPageIndex = null,
+                    selectedPageWords = emptyList(),
+                    selectedWordStartIndex = null,
+                    selectedWordEndIndex = null,
+                    showWordActionMenu = false,
                     searchQuery = if (changedDoc) "" else rs.searchQuery,
                     searchMatches = if (changedDoc) emptyList() else rs.searchMatches,
                     currentSearchMatchIndex = if (changedDoc) 0 else rs.currentSearchMatchIndex,
@@ -894,7 +930,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     parsedTextPages = emptyList(),
                     pageWordBoxes = cachedBoxes.orEmpty(),
                     selectedWordBox = null,
-                    selectedWordPageIndex = null
+                    selectedWordPageIndex = null,
+                    selectedPageWords = emptyList(),
+                    selectedWordStartIndex = null,
+                    selectedWordEndIndex = null,
+                    showWordActionMenu = false
                 )
             }
             if (pageIndex + 1 < doc.pageCount) requestPageBitmap(pageIndex + 1)
@@ -921,6 +961,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     pageWordBoxes = emptyList(),
                     selectedWordBox = null,
                     selectedWordPageIndex = null,
+                    selectedPageWords = emptyList(),
+                    selectedWordStartIndex = null,
+                    selectedWordEndIndex = null,
+                    showWordActionMenu = false,
                     isReflowMode = true
                 )
             }
@@ -957,7 +1001,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         showWordActionMenu = false,
                         selectedWordBox = null,
-                        selectedWordPageIndex = null
+                        selectedWordPageIndex = null,
+                        selectedPageWords = emptyList(),
+                        selectedWordStartIndex = null,
+                        selectedWordEndIndex = null
                     )
                 }
                 return@launch
@@ -969,6 +1016,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         selectedWordBox = hit,
                         selectedWordPageIndex = pageIndex,
+                        selectedPageWords = emptyList(),
+                        selectedWordStartIndex = null,
+                        selectedWordEndIndex = null,
                         showWordActionMenu = false
                     )
                 }
@@ -978,6 +1028,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         selectedWordBox = null,
                         selectedWordPageIndex = null,
+                        selectedPageWords = emptyList(),
+                        selectedWordStartIndex = null,
+                        selectedWordEndIndex = null,
                         showWordActionMenu = false
                     )
                 }
@@ -987,24 +1040,187 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Long-pressing any word in a PDF selects that word and opens the floating Word Action Menu
-     * (Highlight / Underline / Strikethrough / Comment / Edit text / Copy text / Read aloud from here / Define).
+     * Long-pressing any word in a PDF selects that word with interactive draggable Start & End
+     * selection handles (for increasing/decreasing the selection across words and lines) and opens
+     * the floating Word Action Menu (Highlight / Underline / Strikethrough / Comment / Edit text /
+     * Copy text / Search on web / Read aloud / Define).
      */
     fun onPdfWordLongPress(pageIndex: Int, xNorm: Float, yNorm: Float) {
         viewModelScope.launch {
             val rs = _readerState.value
             if (rs.activeToolSection != ReaderToolSection.NONE || rs.activeTool != EditorToolMode.NONE) return@launch
-            val hit = findWordBoxNear(pageIndex, xNorm, yNorm)
-            if (hit != null) {
-                _wordLookup.value = null
-                _readerState.update {
-                    it.copy(
-                        selectedWordBox = hit,
-                        selectedWordPageIndex = pageIndex,
-                        showWordActionMenu = true
+            val orderedWords = ensureOrderedSelectionWordsForPage(pageIndex)
+            if (orderedWords.isEmpty()) return@launch
+
+            val padX = 0.020f
+            val padY = 0.018f
+            val directIdx = orderedWords.indices.firstOrNull { i ->
+                val b = orderedWords[i]
+                xNorm in (b.leftNorm - padX)..(b.rightNorm + padX) &&
+                    yNorm in (b.topNorm - padY)..(b.bottomNorm + padY)
+            }
+            val hitIdx = directIdx ?: orderedWords.indices.minByOrNull { i ->
+                val b = orderedWords[i]
+                val cx = (b.leftNorm + b.rightNorm) / 2f
+                val cy = (b.topNorm + b.bottomNorm) / 2f
+                val dx = (xNorm - cx) * 0.7f
+                val dy = (yNorm - cy) * 1.4f
+                dx * dx + dy * dy
+            }?.takeIf { i ->
+                val b = orderedWords[i]
+                val cx = (b.leftNorm + b.rightNorm) / 2f
+                val cy = (b.topNorm + b.bottomNorm) / 2f
+                kotlin.math.abs(xNorm - cx) <= 0.11f && kotlin.math.abs(yNorm - cy) <= 0.045f
+            } ?: return@launch
+
+            val hit = orderedWords[hitIdx]
+            _wordLookup.value = null
+            _readerState.update {
+                it.copy(
+                    selectedWordBox = hit,
+                    selectedWordPageIndex = pageIndex,
+                    selectedPageWords = orderedWords,
+                    selectedWordStartIndex = hitIdx,
+                    selectedWordEndIndex = hitIdx,
+                    showWordActionMenu = true
+                )
+            }
+        }
+    }
+
+    private suspend fun ensureOrderedSelectionWordsForPage(pageIndex: Int): List<WordBoundingBox> {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return emptyList()
+        val cacheKey = docId to pageIndex
+        val existing = markupWordBoxCache[cacheKey]
+        if (!existing.isNullOrEmpty() && existing.any { it.word.isNotBlank() }) {
+            return PdfCoreEngine.sortWordsInReadingOrder(existing.filter { it.word.isNotBlank() })
+        }
+        val doc = repository.getDocumentById(docId)
+        val targetBmp: Bitmap = rs.pageBitmaps[pageIndex]
+            ?: (if (doc != null && pageIndex == doc.currentPage) rs.currentPageBitmap else null)
+            ?: doc?.takeIf { it.format == DocFormat.PDF.name }?.let {
+                renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, it), pageIndex, targetWidthPx = 1080)
+            }
+            ?: return emptyList()
+        val detected = PdfCoreEngine.detectWordBoundingBoxes(targetBmp, includeAllTokens = true)
+        if (detected.isNotEmpty()) {
+            markupWordBoxCache[cacheKey] = detected
+            val ordered = PdfCoreEngine.sortWordsInReadingOrder(detected.filter { it.word.isNotBlank() })
+            if (_readerState.value.activeDocId == docId) {
+                _readerState.update { state ->
+                    state.copy(
+                        pageWordBoxes = if (pageIndex == doc?.currentPage) ordered else state.pageWordBoxes,
+                        pageWordBoxesByPage = state.pageWordBoxesByPage + (pageIndex to ordered)
                     )
                 }
             }
+            return ordered
+        }
+        return emptyList()
+    }
+
+    fun setWordSelectionRange(startIndex: Int, endIndex: Int) {
+        _readerState.update { rs ->
+            val words = rs.selectedPageWords
+            if (words.isEmpty()) return@update rs
+            val lo = minOf(startIndex, endIndex).coerceIn(0, words.lastIndex)
+            val hi = maxOf(startIndex, endIndex).coerceIn(0, words.lastIndex)
+            rs.copy(
+                selectedWordStartIndex = lo,
+                selectedWordEndIndex = hi,
+                selectedWordBox = words[lo]
+            )
+        }
+    }
+
+    /**
+     * Fine-tunes the current PDF word selection range by 1 word on either the start or end handle.
+     * - adjustStart = true, delta = -1 -> increase selection leftward (include previous word)
+     * - adjustStart = true, delta = +1 -> decrease selection from left (drop first word)
+     * - adjustStart = false, delta = -1 -> decrease selection from right (drop last word)
+     * - adjustStart = false, delta = +1 -> increase selection rightward (include next word)
+     */
+    fun adjustWordSelection(adjustStart: Boolean, delta: Int) {
+        _readerState.update { rs ->
+            val words = rs.selectedPageWords
+            val curStart = rs.selectedWordStartIndex ?: return@update rs
+            val curEnd = rs.selectedWordEndIndex ?: return@update rs
+            if (words.isEmpty()) return@update rs
+            val nextStart = if (adjustStart) (curStart + delta).coerceIn(0, curEnd) else curStart
+            val nextEnd = if (!adjustStart) (curEnd + delta).coerceIn(curStart, words.lastIndex) else curEnd
+            rs.copy(
+                selectedWordStartIndex = nextStart,
+                selectedWordEndIndex = nextEnd,
+                selectedWordBox = words[nextStart]
+            )
+        }
+    }
+
+    /**
+     * Expands the current word selection to cover the entire sentence containing it.
+     */
+    fun expandWordSelectionToSentence() {
+        _readerState.update { rs ->
+            val words = rs.selectedPageWords
+            val curStart = rs.selectedWordStartIndex ?: return@update rs
+            val curEnd = rs.selectedWordEndIndex ?: return@update rs
+            if (words.isEmpty()) return@update rs
+            val sentenceEndRegex = Regex("[.!?][\"'”’)\\]]*$")
+            var s = curStart
+            while (s > 0 && !sentenceEndRegex.containsMatchIn(words[s - 1].word.trim())) {
+                s--
+            }
+            var e = curEnd
+            while (e < words.lastIndex && !sentenceEndRegex.containsMatchIn(words[e].word.trim())) {
+                e++
+            }
+            rs.copy(
+                selectedWordStartIndex = s,
+                selectedWordEndIndex = e,
+                selectedWordBox = words[s]
+            )
+        }
+    }
+
+    /**
+     * Applies Highlight, Underline, or Strikethrough cleanly across every line of the current
+     * multi-word selection and auto-saves directly into the PDF.
+     */
+    fun addMarkupForSelectedWords(type: AnnotationType) {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return
+        val targetPage = rs.selectedWordPageIndex ?: return
+        val lineRects = rs.selectedWordLineBoxes
+        if (lineRects.isEmpty()) return
+        val markupColor = when (type) {
+            AnnotationType.HIGHLIGHT -> 0xCCFFCA00L
+            AnnotationType.UNDERLINE -> 0xFF008A45L
+            AnnotationType.STRIKETHROUGH -> 0xFFE61919L
+            else -> rs.activeColorArgb
+        }
+        viewModelScope.launch {
+            val groupTag = "grp:${System.currentTimeMillis()}"
+            lineRects.forEach { box ->
+                val wNorm = (box.rightNorm - box.leftNorm).coerceIn(0.012f, 0.98f)
+                val hNorm = (box.bottomNorm - box.topNorm).coerceIn(0.010f, 0.16f)
+                repository.insertAnnotation(
+                    AnnotationEntity(
+                        documentId = docId,
+                        pageIndex = targetPage,
+                        type = type.name,
+                        colorArgb = markupColor,
+                        xNorm = box.leftNorm.coerceIn(0f, 0.98f),
+                        yNorm = box.topNorm.coerceIn(0f, 0.98f),
+                        widthNorm = wNorm,
+                        heightNorm = hNorm,
+                        textContent = box.word,
+                        extraPathOrLabel = groupTag
+                    )
+                )
+            }
+            scheduleAutoSaveActivePdf(docId)
+            dismissWordActionMenu()
         }
     }
 
@@ -1043,14 +1259,24 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showWordActionMenu = false,
                 selectedWordBox = null,
-                selectedWordPageIndex = null
+                selectedWordPageIndex = null,
+                selectedPageWords = emptyList(),
+                selectedWordStartIndex = null,
+                selectedWordEndIndex = null
             )
         }
     }
 
     fun defineSelectedWord() {
         val box = _readerState.value.selectedWordBox ?: return
-        _readerState.update { it.copy(showWordActionMenu = false) }
+        _readerState.update {
+            it.copy(
+                showWordActionMenu = false,
+                selectedPageWords = emptyList(),
+                selectedWordStartIndex = null,
+                selectedWordEndIndex = null
+            )
+        }
         lookupTappedWord(box.word)
     }
 
@@ -1761,6 +1987,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 activeColorArgb = defaultColor,
                 selectedWordBox = null,
                 selectedWordPageIndex = null,
+                selectedPageWords = emptyList(),
+                selectedWordStartIndex = null,
+                selectedWordEndIndex = null,
                 showWordActionMenu = false
             )
         }
@@ -2221,7 +2450,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 activeTool = tool,
                 activeColorArgb = smartColor,
                 selectedWordBox = if (tool != EditorToolMode.NONE) null else cur.selectedWordBox,
-                selectedWordPageIndex = if (tool != EditorToolMode.NONE) null else cur.selectedWordPageIndex
+                selectedWordPageIndex = if (tool != EditorToolMode.NONE) null else cur.selectedWordPageIndex,
+                selectedPageWords = if (tool != EditorToolMode.NONE) emptyList() else cur.selectedPageWords,
+                selectedWordStartIndex = if (tool != EditorToolMode.NONE) null else cur.selectedWordStartIndex,
+                selectedWordEndIndex = if (tool != EditorToolMode.NONE) null else cur.selectedWordEndIndex,
+                showWordActionMenu = if (tool != EditorToolMode.NONE) false else cur.showWordActionMenu
             )
         }
         if (tool != EditorToolMode.NONE) {
@@ -2863,7 +3096,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         lang: SupportedLanguage
     ): WordLookupState? {
         val displayWord = cleanedWord.replaceFirstChar { it.uppercase() }
-        // 1. Fast real internet dictionary API (Free Dictionary + MyMemory online translation)
+        // 1. Fast real internet dictionary API (Free Dictionary + Google Dictionary translation)
         val internetRes = try {
             OnlineDictionaryEngine.lookupOnline(cleanedWord, lang)
         } catch (e: CancellationException) {
@@ -2997,6 +3230,9 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedWordBox = null,
                 selectedWordPageIndex = null,
+                selectedPageWords = emptyList(),
+                selectedWordStartIndex = null,
+                selectedWordEndIndex = null,
                 showWordActionMenu = false
             )
         }
@@ -3195,7 +3431,10 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showWordActionMenu = false,
                 selectedWordBox = null,
-                selectedWordPageIndex = null
+                selectedWordPageIndex = null,
+                selectedPageWords = emptyList(),
+                selectedWordStartIndex = null,
+                selectedWordEndIndex = null
             )
         }
 
@@ -4425,6 +4664,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun setShowReadAloudButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowReadAloudButton(visible) }
     fun setShowViewSettingsButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowViewSettingsButton(visible) }
     fun setShowSearchButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowSearchButton(visible) }
+    fun setShowBookmarksButton(visible: Boolean) = viewModelScope.launch { settingsRepo.setShowBookmarksButton(visible) }
+    fun reorderFolders(orderedFolders: List<String>) = viewModelScope.launch { settingsRepo.setFolderOrder(orderedFolders) }
     fun setDefaultZoom(zoom: Float) = viewModelScope.launch { settingsRepo.setDefaultZoom(zoom) }
     fun setMaxZoom(zoom: Float) = viewModelScope.launch { settingsRepo.setMaxZoom(zoom) }
     fun setShowZoomIndicator(show: Boolean) = viewModelScope.launch { settingsRepo.setShowZoomIndicator(show) }

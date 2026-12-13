@@ -71,6 +71,7 @@ data class UserSettings(
     val starredFolders: Set<String> = emptySet(),
     val pinnedDocumentIds: Set<String> = emptySet(),
     val folderTabs: List<String> = emptyList(),
+    val folderOrder: List<String> = emptyList(),
     val syncedDriveFolders: Set<String> = emptySet(),
     val savedSignatureJson: String = "",
     val savedInitialsJson: String = "",
@@ -81,6 +82,7 @@ data class UserSettings(
     val showReadAloudButton: Boolean = true,
     val showViewSettingsButton: Boolean = true,
     val showSearchButton: Boolean = true,
+    val showBookmarksButton: Boolean = true,
     val defaultZoom: Float = 1.0f,
     val maxZoom: Float = 4.0f,
     val showZoomIndicator: Boolean = false,
@@ -116,6 +118,7 @@ class SettingsRepository(private val context: Context) {
         val STARRED_FOLDERS = stringSetPreferencesKey("starred_folders")
         val PINNED_DOCUMENT_IDS = stringSetPreferencesKey("pinned_document_ids")
         val FOLDER_TABS = stringPreferencesKey("folder_tabs_json")
+        val FOLDER_ORDER = stringPreferencesKey("folder_order_json")
         val SYNCED_DRIVE_FOLDERS = stringSetPreferencesKey("synced_drive_folders")
         val SAVED_SIGNATURE_JSON = stringPreferencesKey("saved_signature_json")
         val SAVED_INITIALS_JSON = stringPreferencesKey("saved_initials_json")
@@ -126,6 +129,7 @@ class SettingsRepository(private val context: Context) {
         val SHOW_READ_ALOUD_BUTTON = booleanPreferencesKey("show_read_aloud_button")
         val SHOW_VIEW_SETTINGS_BUTTON = booleanPreferencesKey("show_view_settings_button")
         val SHOW_SEARCH_BUTTON = booleanPreferencesKey("show_search_button")
+        val SHOW_BOOKMARKS_BUTTON = booleanPreferencesKey("show_bookmarks_button")
         val DEFAULT_ZOOM = floatPreferencesKey("default_zoom")
         val MAX_ZOOM = floatPreferencesKey("max_zoom")
         val SHOW_ZOOM_INDICATOR = booleanPreferencesKey("show_zoom_indicator")
@@ -164,6 +168,7 @@ class SettingsRepository(private val context: Context) {
             starredFolders = prefs[Keys.STARRED_FOLDERS] ?: emptySet(),
             pinnedDocumentIds = prefs[Keys.PINNED_DOCUMENT_IDS] ?: emptySet(),
             folderTabs = parseStringList(prefs[Keys.FOLDER_TABS]),
+            folderOrder = parseStringList(prefs[Keys.FOLDER_ORDER]),
             syncedDriveFolders = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet(),
             savedSignatureJson = prefs[Keys.SAVED_SIGNATURE_JSON] ?: "",
             savedInitialsJson = prefs[Keys.SAVED_INITIALS_JSON] ?: "",
@@ -174,6 +179,7 @@ class SettingsRepository(private val context: Context) {
             showReadAloudButton = prefs[Keys.SHOW_READ_ALOUD_BUTTON] ?: true,
             showViewSettingsButton = prefs[Keys.SHOW_VIEW_SETTINGS_BUTTON] ?: true,
             showSearchButton = prefs[Keys.SHOW_SEARCH_BUTTON] ?: true,
+            showBookmarksButton = prefs[Keys.SHOW_BOOKMARKS_BUTTON] ?: true,
             defaultZoom = (prefs[Keys.DEFAULT_ZOOM] ?: 1.0f).coerceIn(1.0f, 2.5f),
             maxZoom = (prefs[Keys.MAX_ZOOM] ?: 4.0f).coerceIn(2.5f, 6.0f),
             showZoomIndicator = prefs[Keys.SHOW_ZOOM_INDICATOR] ?: false,
@@ -405,6 +411,13 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setFolderOrder(orderedFolders: List<String>) {
+        val cleaned = orderedFolders.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        context.folioDataStore.edit { prefs ->
+            prefs[Keys.FOLDER_ORDER] = encodeStringList(cleaned)
+        }
+    }
+
     suspend fun removeFolderMetadata(localFolderName: String) {
         context.folioDataStore.edit { prefs ->
             val currentPinned = prefs[Keys.PINNED_FOLDERS] ?: emptySet()
@@ -413,6 +426,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.STARRED_FOLDERS] = currentStarred - localFolderName
             val currentTabs = parseStringList(prefs[Keys.FOLDER_TABS])
             prefs[Keys.FOLDER_TABS] = encodeStringList(currentTabs.filterNot { it == localFolderName })
+            val currentOrder = parseStringList(prefs[Keys.FOLDER_ORDER])
+            prefs[Keys.FOLDER_ORDER] = encodeStringList(currentOrder.filterNot { it == localFolderName })
             val currentSynced = prefs[Keys.SYNCED_DRIVE_FOLDERS] ?: emptySet()
             prefs[Keys.SYNCED_DRIVE_FOLDERS] = currentSynced.filterNot {
                 it.substringAfter('|', "") == localFolderName
@@ -454,6 +469,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShowSearchButton(visible: Boolean) {
         context.folioDataStore.edit { it[Keys.SHOW_SEARCH_BUTTON] = visible }
+    }
+
+    suspend fun setShowBookmarksButton(visible: Boolean) {
+        context.folioDataStore.edit { it[Keys.SHOW_BOOKMARKS_BUTTON] = visible }
     }
 
     suspend fun setDefaultZoom(zoom: Float) {

@@ -41,8 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-val FolioDialogShape = RoundedCornerShape(8.dp)
-val FolioDialogInputShape = RoundedCornerShape(6.dp)
+val FolioDialogShape = RoundedCornerShape(16.dp)
+val FolioDialogInputShape = RoundedCornerShape(10.dp)
 
 /**
  * Unified, 100% solid, opaque dialog matching FolioPDF's crisp matte app surface,
@@ -60,12 +60,17 @@ fun FolioAlertDialog(
 ) {
     Dialog(
         onDismissRequest = onDismissRequest,
-        properties = properties
+        properties = DialogProperties(
+            dismissOnBackPress = properties.dismissOnBackPress,
+            dismissOnClickOutside = properties.dismissOnClickOutside,
+            usePlatformDefaultWidth = false
+        )
     ) {
         Surface(
             modifier = modifier
                 .fillMaxWidth()
-                .widthIn(min = 280.dp, max = 440.dp),
+                .padding(horizontal = 24.dp)
+                .widthIn(min = 280.dp, max = 420.dp),
             shape = FolioDialogShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -179,17 +184,19 @@ fun FolioDialogCancelButton(
     OutlinedButton(
         onClick = onClick,
         shape = CircleShape,
-        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
         colors = ButtonDefaults.outlinedButtonColors(
             contentColor = MaterialTheme.colorScheme.onSurface
         ),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-        modifier = modifier.widthIn(min = 92.dp)
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+        modifier = modifier
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -217,13 +224,15 @@ fun FolioDialogConfirmButton(
             disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
             disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
         ),
-        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
-        modifier = modifier.widthIn(min = 86.dp)
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+        modifier = modifier
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

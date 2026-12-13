@@ -365,6 +365,139 @@ object PdfCoreEngine {
     }
 
     /**
+     * Groups detected word boxes into visual reading lines (top-to-bottom, left-to-right within each line)
+     * so multi-word selection handles increase and decrease cleanly across words and lines.
+     */
+    fun sortWordsInReadingOrder(words: List<WordBoundingBox>): List<WordBoundingBox> {
+        if (words.size <= 1) return words
+        val sortedByY = words.sortedWith(compareBy({ (it.topNorm + it.bottomNorm) * 0.5f }, { it.leftNorm }))
+        val lines = mutableListOf<MutableList<WordBoundingBox>>()
+        for (wb in sortedByY) {
+            val cy = (wb.topNorm + wb.bottomNorm) * 0.5f
+            val h = (wb.bottomNorm - wb.topNorm).coerceAtLeast(0.008f)
+            val matchingLine = lines.firstOrNull { line ->
+                val ref = line.first()
+                val refCy = (ref.topNorm + ref.bottomNorm) * 0.5f
+                val refH = (ref.bottomNorm - ref.topNorm).coerceAtLeast(0.008f)
+                kotlin.math.abs(cy - refCy) <= max(h, refH) * 0.62f
+            }
+            if (matchingLine != null) {
+                matchingLine.add(wb)
+            } else {
+                lines.add(mutableListOf(wb))
+            }
+        }
+        lines.forEach { it.sortBy { w -> w.leftNorm } }
+        lines.sortBy { line -> line.minOf { it.topNorm } }
+        return lines.flatten()
+    }
+
+    /**
+     * Merges an ordered slice of selected words into continuous per-line bounding boxes
+     * so highlights, underlines, and selection overlays render smoothly without gaps.
+     */
+    fun mergeWordsIntoLineBoxes(selectedWords: List<WordBoundingBox>): List<WordBoundingBox> {
+        if (selectedWords.isEmpty()) return emptyList()
+        val lines = mutableListOf<MutableList<WordBoundingBox>>()
+        for (wb in selectedWords) {
+            val cy = (wb.topNorm + wb.bottomNorm) * 0.5f
+            val h = (wb.bottomNorm - wb.topNorm).coerceAtLeast(0.008f)
+            val currentLine = lines.lastOrNull()
+            val sameLine = if (currentLine != null) {
+                val ref = currentLine.last()
+                val refCy = (ref.topNorm + ref.bottomNorm) * 0.5f
+                val refH = (ref.bottomNorm - ref.topNorm).coerceAtLeast(0.008f)
+                kotlin.math.abs(cy - refCy) <= max(h, refH) * 0.68f && wb.leftNorm >= ref.leftNorm - 0.04f
+            } else false
+            if (sameLine && currentLine != null) {
+                currentLine.add(wb)
+            } else {
+                lines.add(mutableListOf(wb))
+            }
+        }
+        return lines.map { line ->
+            val joined = line.map { it.word.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+            WordBoundingBox(
+                word = joined,
+                leftNorm = line.minOf { it.leftNorm }.coerceIn(0f, 1f),
+                topNorm = line.minOf { it.topNorm }.coerceIn(0f, 1f),
+                rightNorm = line.maxOf { it.rightNorm }.coerceIn(0f, 1f),
+                bottomNorm = line.maxOf { it.bottomNorm }.coerceIn(0f, 1f)
+            )
+        }
+    }
+
+    /**
+     * Maps a normalized pointer coordinate from a dragged selection handle onto the nearest word
+     * index in reading order, snapping cleanly to the closest visual line first and then horizontally.
+     */
+    fun findNearestWordIndexInReadingOrder(
+        orderedWords: List<WordBoundingBox>,
+        xNorm: Float,
+        yNorm: Float
+    ): Int? {
+        if (orderedWords.isEmpty()) return null
+        val cx = xNorm.coerceIn(0f, 1f)
+        val cy = yNorm.coerceIn(0f, 1f)
+
+        // 1. Direct containment hit (with tiny tolerance)
+        val padX = 0.008f
+        val padY = 0.008f
+        val directIdx = orderedWords.indices.firstOrNull { i ->
+            val b = orderedWords[i]
+            cx in (b.leftNorm - padX)..(b.rightNorm + padX) &&
+                cy in (b.topNorm - padY)..(b.bottomNorm + padY)
+        }
+        if (directIdx != null) return directIdx
+
+        // 2. Group indices into visual lines to prevent jumping sideways to adjacent lines
+        val indexedLines = mutableListOf<MutableList<Int>>()
+        for (i in orderedWords.indices) {
+            val wb = orderedWords[i]
+            val wCy = (wb.topNorm + wb.bottomNorm) * 0.5f
+            val wH = (wb.bottomNorm - wb.topNorm).coerceAtLeast(0.008f)
+            val prevLine = indexedLines.lastOrNull()
+            val sameLine = if (prevLine != null) {
+                val ref = orderedWords[prevLine.first()]
+                val refCy = (ref.topNorm + ref.bottomNorm) * 0.5f
+                val refH = (ref.bottomNorm - ref.topNorm).coerceAtLeast(0.008f)
+                kotlin.math.abs(wCy - refCy) <= max(wH, refH) * 0.65f
+            } else false
+            if (sameLine && prevLine != null) {
+                prevLine.add(i)
+            } else {
+                indexedLines.add(mutableListOf(i))
+            }
+        }
+
+        // Find vertically closest line to finger Y
+        val bestLine = indexedLines.minByOrNull { line ->
+            val top = line.minOf { orderedWords[it].topNorm }
+            val bot = line.maxOf { orderedWords[it].bottomNorm }
+            when {
+                cy < top -> top - cy
+                cy > bot -> cy - bot
+                else -> 0f
+            }
+        } ?: return null
+
+        // Snap horizontally within that line
+        val firstWord = orderedWords[bestLine.first()]
+        val lastWord = orderedWords[bestLine.last()]
+        if (cx <= firstWord.leftNorm) return bestLine.first()
+        if (cx >= lastWord.rightNorm) return bestLine.last()
+
+        return bestLine.minByOrNull { idx ->
+            val b = orderedWords[idx]
+            when {
+                cx < b.leftNorm -> b.leftNorm - cx
+                cx > b.rightNorm -> cx - b.rightNorm
+                else -> 0f
+            }
+        }
+    }
+
+    /**
      * Strictly text-only snapping for Highlight, Underline, and Strikethrough:
      * NEVER highlights or strikes blank whitespace/margins — only detected text words & reading lines!
      */

@@ -167,6 +167,11 @@ import com.example.R
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -288,10 +293,15 @@ fun ReaderWorkspaceScreen(
     onPrintActive: (DocumentEntity) -> Unit,
     onPdfPageTap: (Int, Float, Float) -> Unit,
     onPdfWordLongPress: (Int, Float, Float) -> Unit = { _, _, _ -> },
+    onSetWordSelectionRange: (Int, Int) -> Unit = { _, _ -> },
+    onAdjustWordSelection: (Boolean, Int) -> Unit = { _, _ -> },
+    onExpandWordSelectionToSentence: () -> Unit = {},
+    onAddMarkupForSelectedWords: (AnnotationType) -> Unit = {},
     onDismissWordActionMenu: () -> Unit = {},
     onDefineSelectedWord: () -> Unit = {},
     onStartReadAloudFromWord: (Int?, com.example.engine.WordBoundingBox?, String?) -> Unit = { _, _, _ -> },
     onCopyWordText: (String) -> Unit = {},
+    onSearchSelectedTextOnWeb: (String) -> Unit = {},
     onToggleTapVocab: () -> Unit,
     onWordTap: (String) -> Unit,
     onSaveWordLookup: () -> Unit,
@@ -369,7 +379,9 @@ fun ReaderWorkspaceScreen(
     }
 
     var pendingNotePlacement by remember { mutableStateOf<Pair<Int, Triple<AnnotationType, Float, Float>>?>(null) }
+    var editingCommentAnnotation by remember { mutableStateOf<AnnotationEntity?>(null) }
     var textBoxInput by remember { mutableStateOf("") }
+    var isDraggingSelectionHandle by remember { mutableStateOf(false) }
     var pendingFoxitEdit by remember { mutableStateOf<PendingFoxitTextEdit?>(null) }
     var pendingSignaturePos by remember { mutableStateOf<PendingSignatureTarget?>(null) }
     var pendingStampPos by remember { mutableStateOf<Triple<Int, Float, Float>?>(null) }
@@ -501,6 +513,17 @@ fun ReaderWorkspaceScreen(
         pdfSearchQuery = ""
         pdfSearchMatchIdx = 0
         onClearDocumentSearch()
+    }
+
+    BackHandler(enabled = pendingNotePlacement != null) {
+        pendingNotePlacement = null
+        editingCommentAnnotation = null
+        textBoxInput = ""
+    }
+
+    BackHandler(enabled = readerState.showWordActionMenu) {
+        isDraggingSelectionHandle = false
+        onDismissWordActionMenu()
     }
 
     BackHandler(enabled = isAnyToolModeOpen) {
@@ -1322,9 +1345,12 @@ fun ReaderWorkspaceScreen(
                             }
                         )
                     } else {
-                        val canScrollPages = readerState.activeTool == EditorToolMode.NONE && zoomScale <= 1.02f
+                        val canScrollPages = readerState.activeTool == EditorToolMode.NONE &&
+                            zoomScale <= 1.02f &&
+                            !isDraggingSelectionHandle
                         val currentScrollMode by rememberUpdatedState(effectiveScrollMode)
                         val currentActiveTool by rememberUpdatedState(readerState.activeTool)
+                        val latestDraggingSelectionHandle by rememberUpdatedState(isDraggingSelectionHandle)
                         val onDoubleTapViewport: () -> Unit = {
                             if (zoomScaleState.floatValue > 1.05f) {
                                 resetPdfZoom()
@@ -1341,9 +1367,9 @@ fun ReaderWorkspaceScreen(
                         val openEditExisting: (AnnotationEntity) -> Unit = { ann ->
                             val type = AnnotationType.entries.firstOrNull { it.name == ann.type } ?: AnnotationType.TEXT_BOX
                             if (type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT) {
+                                editingCommentAnnotation = ann
                                 textBoxInput = ann.textContent
                                 pendingNotePlacement = ann.pageIndex to Triple(type, ann.xNorm, ann.yNorm)
-                                onDeleteAnnotation(ann.id)
                             } else {
                                 pendingFoxitEdit = PendingFoxitTextEdit(
                                     pageIndex = ann.pageIndex,
@@ -1420,6 +1446,7 @@ fun ReaderWorkspaceScreen(
                                                 event.changes.forEach { it.consume() }
                                             } else if (
                                                 !wasMultiTouch &&
+                                                !latestDraggingSelectionHandle &&
                                                 pressedChanges.size == 1 &&
                                                 zoomScaleState.floatValue > 1.02f &&
                                                 currentActiveTool == EditorToolMode.NONE
@@ -1551,7 +1578,14 @@ fun ReaderWorkspaceScreen(
                                             activeSearchMatchBox = activeSearchBox,
                                             isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                             selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                            selectedWordLineBoxes = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordLineBoxes else emptyList(),
+                                            selectedPageWords = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedPageWords else emptyList(),
+                                            selectedWordStartIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordStartIndex else null,
+                                            selectedWordEndIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordEndIndex else null,
                                             showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
+                                            onSelectionRangeChanged = onSetWordSelectionRange,
+                                            onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
+                                            pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                             onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
@@ -1657,7 +1691,14 @@ fun ReaderWorkspaceScreen(
                                             activeSearchMatchBox = activeSearchBox,
                                             isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                             selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                            selectedWordLineBoxes = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordLineBoxes else emptyList(),
+                                            selectedPageWords = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedPageWords else emptyList(),
+                                            selectedWordStartIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordStartIndex else null,
+                                            selectedWordEndIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordEndIndex else null,
                                             showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
+                                            onSelectionRangeChanged = onSetWordSelectionRange,
+                                            onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
+                                            pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
                                             onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                             onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
@@ -1745,7 +1786,14 @@ fun ReaderWorkspaceScreen(
                                                     activeSearchMatchBox = readerState.searchMatches.getOrNull(readerState.currentSearchMatchIndex)?.takeIf { it.pageIndex == leftIdx }?.box,
                                                     isTranslatingOverlay = isInPlacePdfTranslate && leftBlocks.isEmpty(),
                                                     selectedWordBox = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedWordBox else null,
+                                                    selectedWordLineBoxes = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedWordLineBoxes else emptyList(),
+                                                    selectedPageWords = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedPageWords else emptyList(),
+                                                    selectedWordStartIndex = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedWordStartIndex else null,
+                                                    selectedWordEndIndex = if (readerState.selectedWordPageIndex == leftIdx) readerState.selectedWordEndIndex else null,
                                                     showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == leftIdx,
+                                                    onSelectionRangeChanged = onSetWordSelectionRange,
+                                                    onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
+                                                    pendingCommentPin = pendingNotePlacement?.takeIf { it.first == leftIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
                                                     onPageTap = { x, y -> onPdfPageTap(leftIdx, x, y) },
                                                     onPageLongPress = { x, y -> handlePageLongPress(leftIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
@@ -1795,7 +1843,14 @@ fun ReaderWorkspaceScreen(
                                                     activeSearchMatchBox = readerState.searchMatches.getOrNull(readerState.currentSearchMatchIndex)?.takeIf { it.pageIndex == rightIdx }?.box,
                                                     isTranslatingOverlay = isInPlacePdfTranslate && rightBlocks.isEmpty(),
                                                     selectedWordBox = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedWordBox else null,
+                                                    selectedWordLineBoxes = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedWordLineBoxes else emptyList(),
+                                                    selectedPageWords = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedPageWords else emptyList(),
+                                                    selectedWordStartIndex = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedWordStartIndex else null,
+                                                    selectedWordEndIndex = if (readerState.selectedWordPageIndex == rightIdx) readerState.selectedWordEndIndex else null,
                                                     showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == rightIdx,
+                                                    onSelectionRangeChanged = onSetWordSelectionRange,
+                                                    onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
+                                                    pendingCommentPin = pendingNotePlacement?.takeIf { it.first == rightIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
                                                     onPageTap = { x, y -> onPdfPageTap(rightIdx, x, y) },
                                                     onPageLongPress = { x, y -> handlePageLongPress(rightIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
@@ -1879,7 +1934,14 @@ fun ReaderWorkspaceScreen(
                                         activeSearchMatchBox = activeSearchBox,
                                         isTranslatingOverlay = isInPlacePdfTranslate && overlayBlocks.isEmpty(),
                                         selectedWordBox = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordBox else null,
+                                        selectedWordLineBoxes = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordLineBoxes else emptyList(),
+                                        selectedPageWords = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedPageWords else emptyList(),
+                                        selectedWordStartIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordStartIndex else null,
+                                        selectedWordEndIndex = if (readerState.selectedWordPageIndex == pageIdx) readerState.selectedWordEndIndex else null,
                                         showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
+                                        onSelectionRangeChanged = onSetWordSelectionRange,
+                                        onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
+                                        pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
                                         onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
                                         onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                         onTapPrevPage = { jumpToPage(pageIdx - 1) },
@@ -1970,7 +2032,8 @@ fun ReaderWorkspaceScreen(
             }
 
             // Right-Edge Slide-Out Bookmarks Pull Tab (tap or left-swipe to open instantly)
-            if (!showTocBookmarksSheet &&
+            if (settings.showBookmarksButton &&
+                !showTocBookmarksSheet &&
                 !(readerState.isFullScreenReader && settings.cleanFullScreenMode) &&
                 !isAnyToolModeOpen &&
                 !(isWideTablet && showTabletOutlinePanel && showTabletSideRail)
@@ -2096,19 +2159,21 @@ fun ReaderWorkspaceScreen(
                                     modifier = Modifier.size(19.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = {
-                                    showFullScreenFilterBar = false
-                                    showTocBookmarksSheet = true
-                                },
-                                modifier = Modifier.size(36.dp).testTag("fullscreen_bookmarks_button")
-                            ) {
-                                Icon(
-                                    Icons.Default.Bookmarks,
-                                    contentDescription = "Bookmarks",
-                                    tint = if (bookmarks.isNotEmpty()) MaterialTheme.colorScheme.primary else pillInk.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            if (settings.showBookmarksButton) {
+                                IconButton(
+                                    onClick = {
+                                        showFullScreenFilterBar = false
+                                        showTocBookmarksSheet = true
+                                    },
+                                    modifier = Modifier.size(36.dp).testTag("fullscreen_bookmarks_button")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Bookmarks,
+                                        contentDescription = "Bookmarks",
+                                        tint = if (bookmarks.isNotEmpty()) MaterialTheme.colorScheme.primary else pillInk.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                             IconButton(
                                 onClick = { showFullScreenFilterBar = !showFullScreenFilterBar },
@@ -2229,54 +2294,48 @@ fun ReaderWorkspaceScreen(
                 )
             }
 
-            // Floating Word Selection Action Menu (shown on long-press of any word in PDF)
-            if (readerState.showWordActionMenu && readerState.selectedWordBox != null) {
+            // Floating Word Selection Action Menu (auto-positioned away from selected text, hidden while dragging handles)
+            if (readerState.showWordActionMenu && readerState.selectedWordBox != null && !isDraggingSelectionHandle) {
                 val selBox = readerState.selectedWordBox
+                val selBoxes = readerState.selectedWordBoxes
+                val firstSel = selBoxes.firstOrNull() ?: selBox
+                val lastSel = selBoxes.lastOrNull() ?: selBox
                 val selPage = readerState.selectedWordPageIndex ?: activeDoc.currentPage
-                val wordCenterX = (selBox.leftNorm + selBox.rightNorm) / 2f
-                val wordCenterY = (selBox.topNorm + selBox.bottomNorm) / 2f
+                val selText = readerState.selectedWordText.ifBlank { selBox.word }
+                val wordCenterX = (firstSel.leftNorm + firstSel.rightNorm) / 2f
+                val wordCenterY = (firstSel.topNorm + firstSel.bottomNorm) / 2f
+                val selMidY = (firstSel.topNorm + lastSel.bottomNorm) / 2f
+                val startIdx = readerState.selectedWordStartIndex
+                val endIdx = readerState.selectedWordEndIndex
+                val totalWords = readerState.selectedPageWords.size
+                val menuAlign = if (selMidY < 0.52f) Alignment.BottomCenter else Alignment.TopCenter
+
                 PdfWordSelectionActionMenu(
-                    selectedWord = selBox.word,
+                    selectedWord = selText,
+                    selectedWordCount = selBoxes.size.coerceAtLeast(1),
+                    canExpandStart = startIdx != null && startIdx > 0,
+                    canShrinkStart = startIdx != null && endIdx != null && startIdx < endIdx,
+                    canShrinkEnd = startIdx != null && endIdx != null && endIdx > startIdx,
+                    canExpandEnd = endIdx != null && endIdx < totalWords - 1,
+                    onExpandStart = { onAdjustWordSelection(true, -1) },
+                    onShrinkStart = { onAdjustWordSelection(true, +1) },
+                    onShrinkEnd = { onAdjustWordSelection(false, -1) },
+                    onExpandEnd = { onAdjustWordSelection(false, +1) },
+                    onExpandToSentence = onExpandWordSelectionToSentence,
                     onComment = {
                         onDismissWordActionMenu()
+                        editingCommentAnnotation = null
                         textBoxInput = ""
                         pendingNotePlacement = selPage to Triple(AnnotationType.STICKY_NOTE, wordCenterX, wordCenterY)
                     },
                     onHighlight = {
-                        onAddTextMarkup(
-                            AnnotationType.HIGHLIGHT,
-                            selPage,
-                            selBox.leftNorm,
-                            wordCenterY,
-                            selBox.rightNorm,
-                            wordCenterY,
-                            true
-                        )
-                        onDismissWordActionMenu()
+                        onAddMarkupForSelectedWords(AnnotationType.HIGHLIGHT)
                     },
                     onUnderline = {
-                        onAddTextMarkup(
-                            AnnotationType.UNDERLINE,
-                            selPage,
-                            selBox.leftNorm,
-                            wordCenterY,
-                            selBox.rightNorm,
-                            wordCenterY,
-                            true
-                        )
-                        onDismissWordActionMenu()
+                        onAddMarkupForSelectedWords(AnnotationType.UNDERLINE)
                     },
                     onStrikethrough = {
-                        onAddTextMarkup(
-                            AnnotationType.STRIKETHROUGH,
-                            selPage,
-                            selBox.leftNorm,
-                            wordCenterY,
-                            selBox.rightNorm,
-                            wordCenterY,
-                            true
-                        )
-                        onDismissWordActionMenu()
+                        onAddMarkupForSelectedWords(AnnotationType.STRIKETHROUGH)
                     },
                     onEditText = {
                         onDismissWordActionMenu()
@@ -2286,17 +2345,65 @@ fun ReaderWorkspaceScreen(
                         }
                     },
                     onCopyText = {
-                        onCopyWordText(selBox.word)
+                        onCopyWordText(selText)
+                        onDismissWordActionMenu()
+                    },
+                    onSearchOnWeb = {
+                        onSearchSelectedTextOnWeb(selText)
                         onDismissWordActionMenu()
                     },
                     onReadAloudFromWord = {
-                        onStartReadAloudFromWord(selPage, selBox, selBox.word)
+                        onStartReadAloudFromWord(selPage, firstSel, selText)
                     },
                     onDefine = onDefineSelectedWord,
                     onDismiss = onDismissWordActionMenu,
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(16.dp)
+                        .align(menuAlign)
+                        .then(
+                            if (menuAlign == Alignment.BottomCenter) {
+                                Modifier.navigationBarsPadding().padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
+                            } else {
+                                Modifier.statusBarsPadding().padding(top = 12.dp, start = 16.dp, end = 16.dp)
+                            }
+                        )
+                )
+            }
+
+            // Transparent-Backed Adobe-Style Bottom Comment Composer (no dim scrim covering the PDF!)
+            pendingNotePlacement?.let { (pageIdx, triple) ->
+                val (type, x, y) = triple
+                val existingAnn = editingCommentAnnotation
+                AdobeCommentComposerBar(
+                    value = textBoxInput,
+                    onValueChange = { textBoxInput = it },
+                    isEditingExisting = existingAnn != null,
+                    onSubmit = {
+                        val trimmed = textBoxInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            if (existingAnn != null) {
+                                onUpdateAnnotation(existingAnn.copy(textContent = trimmed))
+                            } else {
+                                onAddAnnotation(type, x, y, 0.08f, 0.05f, "", trimmed, "", pageIdx, null)
+                            }
+                        }
+                        pendingNotePlacement = null
+                        editingCommentAnnotation = null
+                        textBoxInput = ""
+                    },
+                    onDelete = existingAnn?.let { annToDelete ->
+                        {
+                            onDeleteAnnotation(annToDelete.id)
+                            pendingNotePlacement = null
+                            editingCommentAnnotation = null
+                            textBoxInput = ""
+                        }
+                    },
+                    onDismiss = {
+                        pendingNotePlacement = null
+                        editingCommentAnnotation = null
+                        textBoxInput = ""
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
 
@@ -2582,46 +2689,110 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    // Solid-themed Save Changes Prompt when exiting Edit PDF / Draw / Fill & Sign / Comment with unsaved changes
+    // Clean, spacious Save Changes Prompt (zero button text wrapping on any screen size)
     if (readerState.showSaveEditPrompt) {
-        FolioAlertDialog(
+        Dialog(
             onDismissRequest = onDismissSaveEditPrompt,
-            title = { Text("Save changes to PDF?") },
-            text = {
-                Text(
-                    "Do you want to save your edits into \"${activeDoc.title}\" before closing?",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            confirmButton = {
-                FolioDialogConfirmButton(
-                    text = "Save",
-                    onClick = {
-                        selectedAnnotationId = null
-                        onConfirmSaveEditsAndClose()
-                    },
-                    modifier = Modifier.testTag("save_edits_confirm_button")
-                )
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .widthIn(min = 280.dp, max = 396.dp),
+                shape = FolioDialogShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                tonalElevation = 0.dp,
+                shadowElevation = 24.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Save,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Save changes to PDF?",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        text = "Do you want to save your edits into \"${activeDoc.title}\" before closing?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    FolioDialogConfirmButton(
+                        text = "Save changes",
                         onClick = {
                             selectedAnnotationId = null
-                            onDiscardUnsavedEdits()
+                            onConfirmSaveEditsAndClose()
                         },
-                        modifier = Modifier.testTag("save_edits_discard_button")
-                    ) {
-                        Text("Discard", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-                    }
-                    FolioDialogCancelButton(
-                        text = "Cancel",
-                        onClick = onDismissSaveEditPrompt,
-                        modifier = Modifier.testTag("save_edits_cancel_button")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .testTag("save_edits_confirm_button")
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedAnnotationId = null
+                                onDiscardUnsavedEdits()
+                            },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("save_edits_discard_button")
+                        ) {
+                            Text(
+                                text = "Discard",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        FolioDialogCancelButton(
+                            text = "Cancel",
+                            onClick = onDismissSaveEditPrompt,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("save_edits_cancel_button")
+                        )
+                    }
                 }
             }
-        )
+        }
     }
 
     // Adobe-Inspired View Settings Sheet (Continuous, Single, Horizontal, Book, Reflow, Original / Sepia / AMOLED)
@@ -2723,36 +2894,7 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    pendingNotePlacement?.let { (pageIdx, triple) ->
-        val (type, x, y) = triple
-        FolioAlertDialog(
-            onDismissRequest = { pendingNotePlacement = null },
-            title = { Text("Add ${type.label}") },
-            text = {
-                OutlinedTextField(
-                    value = textBoxInput,
-                    onValueChange = { textBoxInput = it },
-                    label = { Text("Comment") },
-                    placeholder = { Text("Write a comment...", fontStyle = FontStyle.Italic) },
-                    minLines = 2,
-                    shape = FolioDialogInputShape,
-                    colors = folioDialogTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                FolioDialogConfirmButton(
-                    text = "Place",
-                    enabled = textBoxInput.isNotBlank(),
-                    onClick = {
-                        onAddAnnotation(type, x, y, 0.42f, 0.08f, "", textBoxInput.trim(), "", pageIdx, null)
-                        pendingNotePlacement = null
-                    }
-                )
-            },
-            dismissButton = { FolioDialogCancelButton(onClick = { pendingNotePlacement = null }) }
-        )
-    }
+    // Comment composer is rendered inline at bottom of reader overlay (transparent PDF above, no modal dialog box)
 
     pendingFoxitEdit?.let { req ->
         val dialogTitle = when {
@@ -3655,7 +3797,14 @@ private fun PdfPageCanvasItem(
     activeSearchMatchBox: com.example.engine.WordBoundingBox? = null,
     isTranslatingOverlay: Boolean,
     selectedWordBox: com.example.engine.WordBoundingBox?,
+    selectedWordLineBoxes: List<com.example.engine.WordBoundingBox> = emptyList(),
+    selectedPageWords: List<com.example.engine.WordBoundingBox> = emptyList(),
+    selectedWordStartIndex: Int? = null,
+    selectedWordEndIndex: Int? = null,
     showWordSelectionHandles: Boolean = false,
+    onSelectionRangeChanged: (Int, Int) -> Unit = { _, _ -> },
+    onSelectionDragStateChanged: (Boolean) -> Unit = {},
+    pendingCommentPin: Pair<Float, Float>? = null,
     onPageTap: (Float, Float) -> Unit,
     onPageLongPress: (Float, Float) -> Unit = { _, _ -> },
     onTapPrevPage: () -> Unit,
@@ -3904,34 +4053,100 @@ private fun PdfPageCanvasItem(
             }
         }
 
-        selectedWordBox?.let { wb ->
+        val activeLineBoxes = remember(selectedWordLineBoxes, selectedWordBox) {
+            if (selectedWordLineBoxes.isNotEmpty()) selectedWordLineBoxes else listOfNotNull(selectedWordBox)
+        }
+        val startHandleWord = remember(selectedPageWords, selectedWordStartIndex, selectedWordBox) {
+            val idx = selectedWordStartIndex
+            if (idx != null && idx in selectedPageWords.indices) selectedPageWords[idx] else selectedWordBox
+        }
+        val endHandleWord = remember(selectedPageWords, selectedWordEndIndex, selectedWordBox) {
+            val idx = selectedWordEndIndex
+            if (idx != null && idx in selectedPageWords.indices) selectedPageWords[idx] else selectedWordBox
+        }
+
+        if (activeLineBoxes.isNotEmpty()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val pad = 4f
-                val l = (wb.leftNorm * size.width - pad).coerceAtLeast(0f)
-                val t = (wb.topNorm * size.height - pad).coerceAtLeast(0f)
-                val rw = ((wb.rightNorm - wb.leftNorm) * size.width + pad * 2f).coerceAtLeast(12f)
-                val rh = ((wb.bottomNorm - wb.topNorm) * size.height + pad * 2f).coerceAtLeast(12f)
+                val padX = 3.dp.toPx()
+                val padY = 2.dp.toPx()
                 if (showWordSelectionHandles) {
-                    val accentBlue = Color(0xFF3898FF)
-                    drawRoundRect(
-                        color = Color(0x553898FF),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(4f, 4f)
-                    )
-                    // Left & right teardrop-like selection anchors at bottom corners
-                    val handleRadius = 9f
-                    drawCircle(
-                        color = accentBlue,
-                        radius = handleRadius,
-                        center = Offset(l, t + rh + handleRadius * 0.65f)
-                    )
-                    drawCircle(
-                        color = accentBlue,
-                        radius = handleRadius,
-                        center = Offset(l + rw, t + rh + handleRadius * 0.65f)
-                    )
+                    val accentBlue = Color(0xFF2E8BFF)
+                    activeLineBoxes.forEach { lb ->
+                        val l = (lb.leftNorm * size.width - padX).coerceAtLeast(0f)
+                        val t = (lb.topNorm * size.height - padY).coerceAtLeast(0f)
+                        val rw = ((lb.rightNorm - lb.leftNorm) * size.width + padX * 2f).coerceAtLeast(10f)
+                        val rh = ((lb.bottomNorm - lb.topNorm) * size.height + padY * 2f).coerceAtLeast(10f)
+                        drawRoundRect(
+                            color = Color(0x553898FF),
+                            topLeft = Offset(l, t),
+                            size = Size(rw, rh),
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        )
+                    }
+                    // Left (Start) vertical caret + teardrop handle
+                    startHandleWord?.let { sw ->
+                        val sx = (sw.leftNorm * size.width - padX * 0.5f).coerceIn(2f, size.width - 2f)
+                        val sTop = (sw.topNorm * size.height - padY).coerceAtLeast(0f)
+                        val sBot = (sw.bottomNorm * size.height + padY).coerceAtMost(size.height)
+                        val r = 10.dp.toPx()
+                        val cy = (sBot + r * 0.95f).coerceAtMost(size.height - r * 0.5f)
+                        drawLine(
+                            color = accentBlue,
+                            start = Offset(sx, sTop),
+                            end = Offset(sx, sBot),
+                            strokeWidth = 2.4.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        val leftDrop = Path().apply {
+                            moveTo(sx, sBot)
+                            lineTo(sx - r * 0.95f, cy - r * 0.1f)
+                            lineTo(sx + r * 0.2f, cy + r * 0.35f)
+                            close()
+                        }
+                        drawPath(path = leftDrop, color = accentBlue)
+                        drawCircle(color = accentBlue, radius = r, center = Offset(sx - r * 0.45f, cy))
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.9f),
+                            radius = r,
+                            center = Offset(sx - r * 0.45f, cy),
+                            style = Stroke(width = 1.6.dp.toPx())
+                        )
+                    }
+                    // Right (End) vertical caret + teardrop handle
+                    endHandleWord?.let { ew ->
+                        val ex = (ew.rightNorm * size.width + padX * 0.5f).coerceIn(2f, size.width - 2f)
+                        val eTop = (ew.topNorm * size.height - padY).coerceAtLeast(0f)
+                        val eBot = (ew.bottomNorm * size.height + padY).coerceAtMost(size.height)
+                        val r = 10.dp.toPx()
+                        val cy = (eBot + r * 0.95f).coerceAtMost(size.height - r * 0.5f)
+                        drawLine(
+                            color = accentBlue,
+                            start = Offset(ex, eTop),
+                            end = Offset(ex, eBot),
+                            strokeWidth = 2.4.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        val rightDrop = Path().apply {
+                            moveTo(ex, eBot)
+                            lineTo(ex + r * 0.95f, cy - r * 0.1f)
+                            lineTo(ex - r * 0.2f, cy + r * 0.35f)
+                            close()
+                        }
+                        drawPath(path = rightDrop, color = accentBlue)
+                        drawCircle(color = accentBlue, radius = r, center = Offset(ex + r * 0.45f, cy))
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.9f),
+                            radius = r,
+                            center = Offset(ex + r * 0.45f, cy),
+                            style = Stroke(width = 1.6.dp.toPx())
+                        )
+                    }
                 } else {
+                    val wb = activeLineBoxes.first()
+                    val l = (wb.leftNorm * size.width - padX).coerceAtLeast(0f)
+                    val t = (wb.topNorm * size.height - padY).coerceAtLeast(0f)
+                    val rw = ((wb.rightNorm - wb.leftNorm) * size.width + padX * 2f).coerceAtLeast(12f)
+                    val rh = ((wb.bottomNorm - wb.topNorm) * size.height + padY * 2f).coerceAtLeast(12f)
                     drawRoundRect(
                         color = Color(0x55FDE047),
                         topLeft = Offset(l, t),
@@ -3947,6 +4162,134 @@ private fun PdfPageCanvasItem(
                     )
                 }
             }
+        }
+
+        // Live translucent yellow comment pin with dashed blue selection ring while typing a comment
+        pendingCommentPin?.let { (pinXNorm, pinYNorm) ->
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = pinXNorm.coerceIn(0.03f, 0.97f) * size.width
+                val cy = pinYNorm.coerceIn(0.03f, 0.97f) * size.height
+                val outerR = 16.dp.toPx()
+                val pinR = 11.5.dp.toPx()
+                drawCircle(
+                    color = Color(0xFF2563EB),
+                    radius = outerR,
+                    center = Offset(cx, cy),
+                    style = Stroke(
+                        width = 2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 5f), 0f)
+                    )
+                )
+                drawCircle(
+                    color = Color(0xE8FACC15),
+                    radius = pinR,
+                    center = Offset(cx, cy)
+                )
+                drawCircle(
+                    color = Color(0xCCFFFFFF),
+                    radius = pinR,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+                val lineW = pinR * 0.95f
+                val lineLeft = cx - lineW / 2f
+                drawLine(
+                    color = Color.White,
+                    start = Offset(lineLeft, cy - pinR * 0.22f),
+                    end = Offset(lineLeft + lineW, cy - pinR * 0.22f),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(lineLeft, cy + pinR * 0.22f),
+                    end = Offset(lineLeft + lineW * 0.72f, cy + pinR * 0.22f),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
+        // Interactive Drag Layer for Start & End PDF Text Selection Teardrop Handles
+        if (showWordSelectionHandles &&
+            startHandleWord != null &&
+            endHandleWord != null &&
+            selectedPageWords.isNotEmpty() &&
+            selectedWordStartIndex != null &&
+            selectedWordEndIndex != null
+        ) {
+            val latestWords by rememberUpdatedState(selectedPageWords)
+            val latestStartIdx by rememberUpdatedState(selectedWordStartIndex)
+            val latestEndIdx by rememberUpdatedState(selectedWordEndIndex)
+            val latestStartWord by rememberUpdatedState(startHandleWord)
+            val latestEndWord by rememberUpdatedState(endHandleWord)
+            val latestRangeChanged by rememberUpdatedState(onSelectionRangeChanged)
+            val latestDragStateChanged by rememberUpdatedState(onSelectionDragStateChanged)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(docId, pageIndex, showWordSelectionHandles) {
+                        val hitRadiusPx = 44.dp.toPx()
+                        val handleDropOffsetPx = 12.dp.toPx()
+                        val fingerLiftPx = 14.dp.toPx()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            val sw = latestStartWord
+                            val ew = latestEndWord
+                            val startHandlePos = Offset(
+                                sw.leftNorm * w - 5.dp.toPx(),
+                                (sw.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
+                            )
+                            val endHandlePos = Offset(
+                                ew.rightNorm * w + 5.dp.toPx(),
+                                (ew.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
+                            )
+                            val distStart = (down.position - startHandlePos).getDistance()
+                            val distEnd = (down.position - endHandlePos).getDistance()
+                            val draggingStart = when {
+                                distStart <= hitRadiusPx && distEnd <= hitRadiusPx -> distStart <= distEnd
+                                distStart <= hitRadiusPx -> true
+                                distEnd <= hitRadiusPx -> false
+                                else -> null
+                            }
+                            if (draggingStart == null) {
+                                return@awaitEachGesture
+                            }
+
+                            down.consume()
+                            val anchorIdx = if (draggingStart) latestEndIdx else latestStartIdx
+                            latestDragStateChanged(true)
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val activeChange = event.changes.firstOrNull { it.id == down.id }
+                                        ?: event.changes.firstOrNull()
+                                    if (activeChange != null && activeChange.pressed) {
+                                        activeChange.consume()
+                                        val xNorm = (activeChange.position.x / w).coerceIn(0f, 1f)
+                                        val yNorm = ((activeChange.position.y - fingerLiftPx) / h).coerceIn(0f, 1f)
+                                        val targetIdx = PdfCoreEngine.findNearestWordIndexInReadingOrder(
+                                            latestWords,
+                                            xNorm,
+                                            yNorm
+                                        )
+                                        if (targetIdx != null) {
+                                            latestRangeChanged(
+                                                minOf(anchorIdx, targetIdx),
+                                                maxOf(anchorIdx, targetIdx)
+                                            )
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                latestDragStateChanged(false)
+                            }
+                        }
+                    }
+            )
         }
 
         InteractiveAnnotationCanvasOverlay(

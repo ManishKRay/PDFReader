@@ -834,6 +834,7 @@ private fun FolioAppShell(
                             },
                             onTogglePinFolder = viewModel::togglePinFolder,
                             onToggleStarFolder = viewModel::toggleStarFolder,
+                            onReorderFolders = viewModel::reorderFolders,
                             onTogglePinDocument = viewModel::togglePinDocument,
                             onAddFolderHomeShortcut = viewModel::pinFolderToAndroidHomeScreen,
                             onRemoveFolder = viewModel::removeFolder,
@@ -955,6 +956,10 @@ private fun FolioAppShell(
                             onPrintActive = viewModel::printDocument,
                             onPdfPageTap = viewModel::onPdfPageTap,
                             onPdfWordLongPress = viewModel::onPdfWordLongPress,
+                            onSetWordSelectionRange = viewModel::setWordSelectionRange,
+                            onAdjustWordSelection = viewModel::adjustWordSelection,
+                            onExpandWordSelectionToSentence = viewModel::expandWordSelectionToSentence,
+                            onAddMarkupForSelectedWords = viewModel::addMarkupForSelectedWords,
                             onDismissWordActionMenu = viewModel::dismissWordActionMenu,
                             onDefineSelectedWord = viewModel::defineSelectedWord,
                             onStartReadAloudFromWord = { pageIdx, wordBox, fallbackWord ->
@@ -962,9 +967,29 @@ private fun FolioAppShell(
                                 viewModel.startAudiobookFromSelectedWord(pageIdx, wordBox, fallbackWord)
                             },
                             onCopyWordText = { wordText ->
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("PDF Text", wordText))
-                                viewModel.emitMessage("Copied \"$wordText\"")
+                                val cleanText = wordText.trim()
+                                if (cleanText.isNotEmpty()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("PDF Text", cleanText))
+                                    val preview = if (cleanText.length > 42) cleanText.take(42) + "…" else cleanText
+                                    viewModel.emitMessage("Copied \"$preview\"")
+                                }
+                            },
+                            onSearchSelectedTextOnWeb = { selectedText ->
+                                val query = selectedText.trim()
+                                if (query.isNotEmpty()) {
+                                    val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+                                    val searchUri = Uri.parse("https://www.google.com/search?q=$encoded")
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, searchUri).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }.onFailure {
+                                        viewModel.emitMessage("No web browser app available.")
+                                    }
+                                }
                             },
                             onToggleTapVocab = viewModel::toggleTapVocabEnabled,
                             onWordTap = viewModel::lookupTappedWord,
@@ -1047,6 +1072,7 @@ private fun FolioAppShell(
                             onSetShowReadAloudButton = viewModel::setShowReadAloudButton,
                             onSetShowViewSettingsButton = viewModel::setShowViewSettingsButton,
                             onSetShowSearchButton = viewModel::setShowSearchButton,
+                            onSetShowBookmarksButton = viewModel::setShowBookmarksButton,
                             onSetDefaultZoom = viewModel::setDefaultZoom,
                             onSetMaxZoom = viewModel::setMaxZoom,
                             onSetShowZoomIndicator = viewModel::setShowZoomIndicator,

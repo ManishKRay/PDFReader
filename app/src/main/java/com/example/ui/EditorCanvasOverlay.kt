@@ -910,13 +910,69 @@ fun InteractiveAnnotationCanvasOverlay(
                         }
                     }
 
-                    type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT -> {
-                        val bg = if (type == AnnotationType.STICKY_NOTE) Color(0xFFFEF3C7) else Color(0xFFDBEAFE)
+                    type == AnnotationType.STICKY_NOTE -> {
+                        val commentTapMod = if (!isEditModeOpen) {
+                            Modifier.clickable { onEditExistingAnnotation(ann) }
+                        } else {
+                            interactiveMod
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .offset(x = (-17).dp, y = (-17).dp)
+                                .then(commentTapMod)
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val r = size.minDimension * 0.36f
+                                if (isSelected) {
+                                    drawCircle(
+                                        color = Color(0xFF2563EB),
+                                        radius = size.minDimension * 0.47f,
+                                        style = Stroke(
+                                            width = 2.dp.toPx(),
+                                            pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                                                floatArrayOf(6f, 5f), 0f
+                                            )
+                                        )
+                                    )
+                                }
+                                drawCircle(
+                                    color = Color(0xDDFACC15),
+                                    radius = r
+                                )
+                                drawCircle(
+                                    color = Color(0xAAFFFFFF),
+                                    radius = r,
+                                    style = Stroke(width = 1.2.dp.toPx())
+                                )
+                                // Crisp speech-bubble text lines inside the pin
+                                val lineW = r * 0.95f
+                                val lineLeft = center.x - lineW / 2f
+                                drawLine(
+                                    color = Color.White,
+                                    start = Offset(lineLeft, center.y - r * 0.22f),
+                                    end = Offset(lineLeft + lineW, center.y - r * 0.22f),
+                                    strokeWidth = 1.8.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                                drawLine(
+                                    color = Color.White,
+                                    start = Offset(lineLeft, center.y + r * 0.22f),
+                                    end = Offset(lineLeft + lineW * 0.72f, center.y + r * 0.22f),
+                                    strokeWidth = 1.8.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                    }
+
+                    type == AnnotationType.SHAPE_CALLOUT -> {
                         Surface(
                             modifier = Modifier
                                 .then(selectionBorder)
                                 .then(interactiveMod),
-                            color = bg,
+                            color = Color(0xCCDBEAFE),
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else Color(0xFF1B2A4A))
                         ) {

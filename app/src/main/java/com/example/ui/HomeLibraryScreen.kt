@@ -2,12 +2,20 @@ package com.example.ui
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,6 +56,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
@@ -88,25 +98,34 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.delay
 import com.example.data.DocFormat
 import com.example.data.DocumentEntity
 import com.example.data.LinkedGoogleAccount
@@ -158,6 +177,7 @@ fun HomeLibraryScreen(
     onUploadDevicePdfToDrive: () -> Unit = {},
     onTogglePinFolder: (String) -> Unit,
     onToggleStarFolder: (String) -> Unit = {},
+    onReorderFolders: (List<String>) -> Unit = {},
     onTogglePinDocument: (DocumentEntity) -> Unit = {},
     onAddFolderHomeShortcut: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
@@ -181,27 +201,46 @@ fun HomeLibraryScreen(
     val folderCounts = remember(documents) {
         documents.groupingBy { it.folderName }.eachCount()
     }
-    val folders = remember(folderCounts, settings.pinnedFolders, settings.starredFolders, settings.folderTabs) {
+    val folderOrderIndex = remember(settings.folderOrder) {
+        settings.folderOrder.withIndex().associate { it.value to it.index }
+    }
+    val folders = remember(
+        folderCounts,
+        settings.pinnedFolders,
+        settings.starredFolders,
+        settings.folderTabs,
+        folderOrderIndex,
+        searchQuery
+    ) {
+        val q = searchQuery.trim().lowercase()
         (folderCounts.keys + settings.pinnedFolders + settings.starredFolders + settings.folderTabs)
             .distinct()
+            .filter { q.isEmpty() || it.lowercase().contains(q) }
             .sortedWith(
-                compareByDescending<String> { it in settings.pinnedFolders }
+                compareBy<String> { folderOrderIndex[it] ?: Int.MAX_VALUE }
+                    .thenByDescending { it in settings.pinnedFolders }
                     .thenByDescending { it in settings.starredFolders }
                     .thenBy { it.lowercase() }
             )
     }
 
-    val pinnedFoldersList = remember(settings.pinnedFolders, searchQuery) {
+    val pinnedFoldersList = remember(settings.pinnedFolders, searchQuery, folderOrderIndex) {
         val q = searchQuery.trim().lowercase()
         settings.pinnedFolders
             .filter { q.isEmpty() || it.lowercase().contains(q) }
-            .sortedBy { it.lowercase() }
+            .sortedWith(
+                compareBy<String> { folderOrderIndex[it] ?: Int.MAX_VALUE }
+                    .thenBy { it.lowercase() }
+            )
     }
-    val starredFoldersList = remember(settings.starredFolders, searchQuery) {
+    val starredFoldersList = remember(settings.starredFolders, searchQuery, folderOrderIndex) {
         val q = searchQuery.trim().lowercase()
         settings.starredFolders
             .filter { q.isEmpty() || it.lowercase().contains(q) }
-            .sortedBy { it.lowercase() }
+            .sortedWith(
+                compareBy<String> { folderOrderIndex[it] ?: Int.MAX_VALUE }
+                    .thenBy { it.lowercase() }
+            )
     }
 
     val displayedDocs = remember(documents, activeFilter, selectedFolder, activeFolderTab, settings.pinnedDocumentIds) {
@@ -531,6 +570,8 @@ fun HomeLibraryScreen(
                             onAddFolderShortcut = onAddFolderHomeShortcut,
                             onRemoveFolder = { folderToRemove = it },
                             onResyncDriveFolder = onResyncDriveFolder,
+                            dragEnabled = searchQuery.isBlank(),
+                            onReorderFolders = onReorderFolders,
                             modifier = Modifier.weight(1f)
                         )
                     } else {
@@ -1045,6 +1086,7 @@ fun HomeLibraryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FoldersDirectoryPane(
     folders: List<String>,
@@ -1063,14 +1105,141 @@ private fun FoldersDirectoryPane(
     onAddFolderShortcut: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
     onResyncDriveFolder: (String) -> Unit,
+    dragEnabled: Boolean = true,
+    onReorderFolders: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val listState = rememberLazyListState()
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val handleZonePx = with(density) { 58.dp.toPx() }
+    val autoScrollEdgePx = with(density) { 68.dp.toPx() }
+
+    var localFolders by remember { mutableStateOf(folders) }
+    var draggingFolder by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var autoScrollSpeed by remember { mutableFloatStateOf(0f) }
+
+    val latestOnReorder by rememberUpdatedState(onReorderFolders)
+    val latestDragEnabled by rememberUpdatedState(dragEnabled && localFolders.size > 1)
+
+    LaunchedEffect(folders) {
+        if (draggingFolder == null) {
+            localFolders = folders
+        }
+    }
+
+    LaunchedEffect(draggingFolder, autoScrollSpeed) {
+        if (draggingFolder == null || autoScrollSpeed == 0f) return@LaunchedEffect
+        while (draggingFolder != null && autoScrollSpeed != 0f) {
+            listState.scrollBy(autoScrollSpeed)
+            delay(16L)
+        }
+    }
+
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        state = listState,
+        userScrollEnabled = draggingFolder == null,
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!latestDragEnabled) return@awaitEachGesture
+
+                    val hitItem = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                        val key = item.key as? String
+                        key != null &&
+                            key.startsWith("folder_item:") &&
+                            down.position.y >= item.offset &&
+                            down.position.y <= item.offset + item.size
+                    } ?: return@awaitEachGesture
+
+                    val itemKey = hitItem.key as String
+                    val folderName = itemKey.removePrefix("folder_item:")
+                    val touchedHandleZone = down.position.x <= handleZonePx
+
+                    val startChange = if (touchedHandleZone) {
+                        awaitVerticalTouchSlopOrCancellation(down.id) { change, _ ->
+                            change.consume()
+                        } ?: return@awaitEachGesture
+                    } else {
+                        awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                    }
+
+                    val startInfo = listState.layoutInfo.visibleItemsInfo
+                        .firstOrNull { it.key == itemKey } ?: return@awaitEachGesture
+                    val grabOffsetInItem = startChange.position.y - startInfo.offset
+
+                    draggingFolder = folderName
+                    dragOffsetY = 0f
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+
+                    var orderChanged = false
+                    try {
+                        drag(startChange.id) { change ->
+                            change.consume()
+                            val fingerY = change.position.y
+                            val visibleItems = listState.layoutInfo.visibleItemsInfo
+                            val curInfo = visibleItems.firstOrNull { it.key == itemKey }
+                            if (curInfo != null) {
+                                dragOffsetY = (fingerY - grabOffsetInItem) - curInfo.offset
+                                val draggedCenterY = fingerY - grabOffsetInItem + curInfo.size / 2f
+
+                                val viewportH = listState.layoutInfo.viewportSize.height.toFloat()
+                                autoScrollSpeed = when {
+                                    fingerY < autoScrollEdgePx -> -16f
+                                    fingerY > viewportH - autoScrollEdgePx -> 16f
+                                    else -> 0f
+                                }
+
+                                val curIdx = localFolders.indexOf(folderName)
+                                if (curIdx >= 0) {
+                                    val swapTarget = visibleItems.firstOrNull { item ->
+                                        val k = item.key as? String
+                                        if (k == null || !k.startsWith("folder_item:") || k == itemKey) {
+                                            false
+                                        } else {
+                                            val targetFolder = k.removePrefix("folder_item:")
+                                            val targetIdx = localFolders.indexOf(targetFolder)
+                                            when {
+                                                targetIdx > curIdx -> draggedCenterY > item.offset + item.size * 0.48f
+                                                targetIdx in 0 until curIdx -> draggedCenterY < item.offset + item.size * 0.52f
+                                                else -> false
+                                            }
+                                        }
+                                    }
+                                    if (swapTarget != null) {
+                                        val targetFolder = (swapTarget.key as String).removePrefix("folder_item:")
+                                        val targetIdx = localFolders.indexOf(targetFolder)
+                                        if (targetIdx >= 0 && targetIdx != curIdx) {
+                                            val updated = localFolders.toMutableList()
+                                            val moved = updated.removeAt(curIdx)
+                                            updated.add(targetIdx, moved)
+                                            localFolders = updated
+                                            orderChanged = true
+                                            dragOffsetY = (fingerY - grabOffsetInItem) - swapTarget.offset
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        val finalOrder = localFolders
+                        draggingFolder = null
+                        dragOffsetY = 0f
+                        autoScrollSpeed = 0f
+                        if (orderChanged) {
+                            latestOnReorder(finalOrder)
+                        }
+                    }
+                }
+            },
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
+        item(key = "folders_header_actions") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1110,11 +1279,30 @@ private fun FoldersDirectoryPane(
                     Spacer(Modifier.width(6.dp))
                     Text("Google Drive Sync", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                if (dragEnabled && localFolders.size > 1) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DragHandle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Drag handle or hold any folder to rearrange",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                        )
+                    }
+                }
             }
         }
 
-        if (folders.isEmpty()) {
-            item {
+        if (localFolders.isEmpty()) {
+            item(key = "folders_empty") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1125,30 +1313,70 @@ private fun FoldersDirectoryPane(
                 }
             }
         } else {
-            items(folders, key = { it }) { folder ->
+            items(localFolders, key = { "folder_item:$it" }) { folder ->
                 val isPinned = folder in pinnedFolders
                 val isStarred = folder in starredFolders
                 val isTab = folder in folderTabs
                 val isDrive = isSyncedDriveFolder(folder)
                 val count = folderCounts[folder] ?: 0
+                val isDragging = draggingFolder == folder
+                val dragScale by animateFloatAsState(
+                    targetValue = if (isDragging) 1.025f else 1f,
+                    label = "folderDragScale"
+                )
+                val dragElevation by animateDpAsState(
+                    targetValue = if (isDragging) 10.dp else 0.dp,
+                    label = "folderDragElevation"
+                )
                 var menuExpanded by remember { mutableStateOf(false) }
+
                 Surface(
-                    onClick = { onOpenFolder(folder) },
+                    onClick = { if (draggingFolder == null) onOpenFolder(folder) },
                     shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
+                    color = if (isDragging) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface,
+                    shadowElevation = dragElevation,
                     border = BorderStroke(
-                        1.dp,
-                        if (isPinned) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        width = if (isDragging) 1.5.dp else 1.dp,
+                        color = when {
+                            isDragging -> MaterialTheme.colorScheme.primary
+                            isPinned -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        }
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(if (!isDragging) Modifier.animateItem() else Modifier)
+                        .zIndex(if (isDragging) 10f else 0f)
+                        .graphicsLayer {
+                            translationY = if (isDragging) dragOffsetY else 0f
+                            scaleX = dragScale
+                            scaleY = dragScale
+                        }
                         .testTag("folder_row_$folder")
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        modifier = Modifier.padding(start = 8.dp, end = 10.dp, top = 10.dp, bottom = 10.dp)
                     ) {
+                        if (dragEnabled && localFolders.size > 1) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(width = 32.dp, height = 40.dp)
+                                    .testTag("folder_drag_handle_$folder")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DragHandle,
+                                    contentDescription = "Drag to reorder $folder",
+                                    tint = if (isDragging) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                        } else {
+                            Spacer(Modifier.width(6.dp))
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
