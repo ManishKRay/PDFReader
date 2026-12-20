@@ -227,7 +227,7 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf("3x" to 3.0f, "4x" to 4.0f, "5x" to 5.0f, "6x" to 6.0f)) { (lbl, value) ->
+                    items(listOf("4x" to 4.0f, "6x" to 6.0f, "8x" to 8.0f, "10x" to 10.0f)) { (lbl, value) ->
                         SettingsPillChip(
                             label = lbl,
                             selected = abs(settings.maxZoom - value) < 0.1f,

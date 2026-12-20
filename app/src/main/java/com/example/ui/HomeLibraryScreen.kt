@@ -189,9 +189,16 @@ fun HomeLibraryScreen(
     onUnlockPassword: (DocumentEntity, String) -> Unit,
     onPinToHome: (DocumentEntity) -> Unit,
     onPrint: (DocumentEntity) -> Unit,
-    onDelete: (DocumentEntity) -> Unit
+    onDelete: (DocumentEntity) -> Unit,
+    allDocuments: List<DocumentEntity> = documents,
+    onPickImagesToPdf: () -> Unit = onImportPicker,
+    voiceSearchQuery: String = "",
+    onConsumeVoiceSearch: () -> Unit = {},
+    onLaunchVoiceSearch: () -> Unit = {}
 ) {
     var showQuickAddSheet by remember { mutableStateOf(false) }
+    var showOpenFileScreen by remember { mutableStateOf(false) }
+    var openFileSubScreen by remember { mutableStateOf<String?>(null) } // "device" | "recent"
     var showSearchBar by remember { mutableStateOf(searchQuery.isNotEmpty()) }
     var passwordTargetDoc by remember { mutableStateOf<DocumentEntity?>(null) }
     var passwordInput by remember { mutableStateOf("") }
@@ -963,13 +970,22 @@ fun HomeLibraryScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Add Folder", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                QuickAddOptionRow(
+                    icon = Icons.Default.Description,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    title = "Open file",
+                    testTag = "quick_add_open_file_button"
+                ) {
+                    showQuickAddSheet = false
+                    openFileSubScreen = null
+                    showOpenFileScreen = true
+                }
                 QuickAddOptionRow(
                     icon = Icons.Default.FolderOpen,
                     tint = Color(0xFF3B82F6),
-                    title = "Add Folder Tab From Storage",
+                    title = "Add folder tab from storage",
                     testTag = "add_folder_tab_storage_sheet_button"
                 ) {
                     showQuickAddSheet = false
@@ -978,7 +994,7 @@ fun HomeLibraryScreen(
                 QuickAddOptionRow(
                     icon = Icons.Default.CreateNewFolder,
                     tint = Color(0xFFF59E0B),
-                    title = "Add Folder From Device",
+                    title = "Add folder from device",
                     testTag = "add_device_folder_button"
                 ) {
                     showQuickAddSheet = false
@@ -987,7 +1003,7 @@ fun HomeLibraryScreen(
                 QuickAddOptionRow(
                     icon = Icons.Default.Cloud,
                     tint = Color(0xFF10B981),
-                    title = "Sync Backup/FolioPDF (Google Drive)",
+                    title = "Sync Google Drive folder",
                     testTag = "sync_google_drive_folder_button"
                 ) {
                     showQuickAddSheet = false
@@ -995,6 +1011,66 @@ fun HomeLibraryScreen(
                     if (!driveState.isConnected) onConnectGoogleDrive()
                 }
             }
+        }
+    }
+
+    if (showOpenFileScreen) {
+        when (openFileSubScreen) {
+            "device" -> OnThisDeviceFilesScreen(
+                title = "On this device",
+                sectionHeader = "ON THIS DEVICE",
+                documents = allDocuments,
+                voiceSearchQuery = voiceSearchQuery,
+                onConsumeVoiceSearch = onConsumeVoiceSearch,
+                onLaunchVoiceSearch = onLaunchVoiceSearch,
+                onBack = { openFileSubScreen = null },
+                onOpenDocument = { doc ->
+                    showOpenFileScreen = false
+                    openFileSubScreen = null
+                    onOpenDocument(doc)
+                }
+            )
+            "recent" -> OnThisDeviceFilesScreen(
+                title = "Recent",
+                sectionHeader = "RECENT FILES",
+                documents = allDocuments.filter { it.lastOpenedAt > 0L },
+                voiceSearchQuery = voiceSearchQuery,
+                onConsumeVoiceSearch = onConsumeVoiceSearch,
+                onLaunchVoiceSearch = onLaunchVoiceSearch,
+                onBack = { openFileSubScreen = null },
+                onOpenDocument = { doc ->
+                    showOpenFileScreen = false
+                    openFileSubScreen = null
+                    onOpenDocument(doc)
+                }
+            )
+            else -> OpenFilePickerScreen(
+                documents = allDocuments,
+                isDriveConnected = driveState.isConnected,
+                voiceSearchQuery = voiceSearchQuery,
+                onConsumeVoiceSearch = onConsumeVoiceSearch,
+                onLaunchVoiceSearch = onLaunchVoiceSearch,
+                onBack = { showOpenFileScreen = false },
+                onOpenOnThisDevice = { openFileSubScreen = "device" },
+                onOpenRecent = { openFileSubScreen = "recent" },
+                onOpenPhotos = {
+                    showOpenFileScreen = false
+                    onPickImagesToPdf()
+                },
+                onOpenGoogleDrive = {
+                    showOpenFileScreen = false
+                    onFilterChange(LibraryFilter.DRIVE)
+                    if (!driveState.isConnected) onConnectGoogleDrive()
+                },
+                onBrowseMoreFiles = {
+                    showOpenFileScreen = false
+                    onImportPicker()
+                },
+                onOpenDocument = { doc ->
+                    showOpenFileScreen = false
+                    onOpenDocument(doc)
+                }
+            )
         }
     }
 

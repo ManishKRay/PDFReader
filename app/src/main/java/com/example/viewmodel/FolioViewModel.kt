@@ -156,6 +156,25 @@ data class PdfSearchMatch(
     val matchedText: String = ""
 )
 
+data class ZoomedPageTile(
+    val docId: Long,
+    val pageIndex: Int,
+    val normLeft: Float,
+    val normTop: Float,
+    val normRight: Float,
+    val normBottom: Float,
+    val bitmap: Bitmap,
+    val screenLeftPx: Float,
+    val screenTopPx: Float,
+    val screenWidthPx: Float,
+    val screenHeightPx: Float,
+    val zoomScale: Float,
+    val panX: Float,
+    val panY: Float,
+    val scrollIndex: Int,
+    val scrollOffset: Int
+)
+
 data class ReaderUiState(
     val openTabIds: List<Long> = emptyList(),
     val activeDocId: Long? = null,
@@ -169,12 +188,16 @@ data class ReaderUiState(
     val isTapVocabEnabled: Boolean = true,
     val activeToolSection: ReaderToolSection = ReaderToolSection.NONE,
     val activeTool: EditorToolMode = EditorToolMode.NONE,
-    val activeColorArgb: Long = 0xCCFFCA00L,
+    val activeColorArgb: Long = 0xFFFFD600L,
     val activeStrokeWidth: Float = 5.5f,
     val snapToShapeEnabled: Boolean = false,
     val currentPageBitmap: Bitmap? = null,
     val rightSpreadBitmap: Bitmap? = null,
     val pageBitmaps: Map<Int, Bitmap> = emptyMap(),
+    val zoomedPageIndex: Int? = null,
+    val zoomedPageWidthPx: Int = 0,
+    val zoomedPageBitmap: Bitmap? = null,
+    val zoomedPageTile: ZoomedPageTile? = null,
     val splitSecondaryBitmap: Bitmap? = null,
     val splitSecondaryBitmaps: Map<Int, Bitmap> = emptyMap(),
     val splitSecondaryPage: Int = 0,
@@ -251,6 +274,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     private val extractingReflowKeys = mutableSetOf<Pair<Long, Int>>()
     private val reflowPageCache = mutableMapOf<Long, MutableMap<Int, List<ReflowParagraphBlock>>>()
     private var wholeViewTranslationJob: Job? = null
+    private var zoomRenderJob: Job? = null
     private var autoSavePdfJob: Job? = null
     private var fastSidecarPushJob: Job? = null
     private var driveLivePollJob: Job? = null
@@ -794,6 +818,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             }
             requestPageBitmap(clamped)
             if (clamped + 1 < doc.pageCount) requestPageBitmap(clamped + 1)
+            if (clamped + 2 < doc.pageCount) requestPageBitmap(clamped + 2)
             if (clamped - 1 >= 0) requestPageBitmap(clamped - 1)
         }
     }
@@ -856,7 +881,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 if (_readerState.value.activeDocId == docId) {
                     _readerState.update { rs ->
                         val center = doc.currentPage
-                        val updatedMap = trimBitmapCache(rs.pageBitmaps + (pageIndex to bmp), center, 10)
+                        val updatedMap = trimBitmapCache(rs.pageBitmaps + (pageIndex to bmp), center, 16)
                         rs.copy(
                             pageBitmaps = updatedMap,
                             currentPageBitmap = if (pageIndex == doc.currentPage) bmp else rs.currentPageBitmap
@@ -865,6 +890,145 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 renderingPageKeys.remove(key)
+            }
+        }
+    }
+
+    fun requestZoomedPageBitmap(pageIndex: Int, targetWidthPx: Int) {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return
+        val tieredWidth = when {
+            targetWidthPx >= 2350 -> 2600
+            targetWidthPx >= 1850 -> 2100
+            else -> 1600
+        }
+        if (rs.zoomedPageIndex == pageIndex &&
+            rs.zoomedPageWidthPx >= tieredWidth &&
+            rs.zoomedPageBitmap != null &&
+            !rs.zoomedPageBitmap.isRecycled
+        ) {
+            return
+        }
+        zoomRenderJob?.cancel()
+        zoomRenderJob = viewModelScope.launch {
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            if (doc.format != DocFormat.PDF.name || pageIndex !in 0 until doc.pageCount) return@launch
+            val bmp = renderPageWithSettings(
+                PdfCoreEngine.getCleanSourcePdfFile(appContext, doc),
+                pageIndex,
+                targetWidthPx = tieredWidth
+            ) ?: return@launch
+            if (_readerState.value.activeDocId == docId) {
+                _readerState.update { cur ->
+                    cur.copy(
+                        zoomedPageIndex = pageIndex,
+                        zoomedPageWidthPx = tieredWidth,
+                        zoomedPageBitmap = bmp
+                    )
+                }
+            }
+        }
+    }
+
+    fun requestZoomedPageTile(
+        pageIndex: Int,
+        normLeft: Float,
+        normTop: Float,
+        normRight: Float,
+        normBottom: Float,
+        screenLeftPx: Float,
+        screenTopPx: Float,
+        screenWidthPx: Float,
+        screenHeightPx: Float,
+        zoomScale: Float,
+        panX: Float,
+        panY: Float,
+        scrollIndex: Int,
+        scrollOffset: Int
+    ) {
+        val rs = _readerState.value
+        val docId = rs.activeDocId ?: return
+        val existing = rs.zoomedPageTile
+        if (existing != null &&
+            !existing.bitmap.isRecycled &&
+            existing.docId == docId &&
+            existing.pageIndex == pageIndex &&
+            kotlin.math.abs(existing.zoomScale - zoomScale) < 0.005f &&
+            kotlin.math.abs(existing.panX - panX) < 1.0f &&
+            kotlin.math.abs(existing.panY - panY) < 1.0f &&
+            existing.scrollIndex == scrollIndex &&
+            existing.scrollOffset == scrollOffset &&
+            kotlin.math.abs(existing.screenWidthPx - screenWidthPx) < 1.5f &&
+            kotlin.math.abs(existing.screenHeightPx - screenHeightPx) < 1.5f
+        ) {
+            return
+        }
+        zoomRenderJob?.cancel()
+        zoomRenderJob = viewModelScope.launch {
+            val doc = repository.getDocumentById(docId) ?: return@launch
+            if (doc.format != DocFormat.PDF.name || pageIndex !in 0 until doc.pageCount) return@launch
+            val currentSettings = settings.value
+            val outW = kotlin.math.round(screenWidthPx).toInt().coerceIn(64, 2400)
+            val outH = kotlin.math.round(screenHeightPx).toInt().coerceIn(64, 2800)
+            val bmp = PdfCoreEngine.renderPdfPageRegion(
+                file = PdfCoreEngine.getCleanSourcePdfFile(appContext, doc),
+                pageIndex = pageIndex,
+                normLeft = normLeft,
+                normTop = normTop,
+                normRight = normRight,
+                normBottom = normBottom,
+                outWidthPx = outW,
+                outHeightPx = outH,
+                contrastBooster = currentSettings.contrastBooster,
+                sepiaTint = false
+            ) ?: return@launch
+            if (_readerState.value.activeDocId == docId) {
+                _readerState.update { cur ->
+                    cur.copy(
+                        zoomedPageTile = ZoomedPageTile(
+                            docId = docId,
+                            pageIndex = pageIndex,
+                            normLeft = normLeft,
+                            normTop = normTop,
+                            normRight = normRight,
+                            normBottom = normBottom,
+                            bitmap = bmp,
+                            screenLeftPx = screenLeftPx,
+                            screenTopPx = screenTopPx,
+                            screenWidthPx = screenWidthPx,
+                            screenHeightPx = screenHeightPx,
+                            zoomScale = zoomScale,
+                            panX = panX,
+                            panY = panY,
+                            scrollIndex = scrollIndex,
+                            scrollOffset = scrollOffset
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearZoomedPageTile() {
+        zoomRenderJob?.cancel()
+        zoomRenderJob = null
+        if (_readerState.value.zoomedPageTile != null) {
+            _readerState.update { it.copy(zoomedPageTile = null) }
+        }
+    }
+
+    fun clearZoomedPageBitmap() {
+        zoomRenderJob?.cancel()
+        zoomRenderJob = null
+        val cur = _readerState.value
+        if (cur.zoomedPageBitmap != null || cur.zoomedPageIndex != null || cur.zoomedPageTile != null) {
+            _readerState.update {
+                it.copy(
+                    zoomedPageIndex = null,
+                    zoomedPageWidthPx = 0,
+                    zoomedPageBitmap = null,
+                    zoomedPageTile = null
+                )
             }
         }
     }
@@ -925,7 +1089,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     currentPageBitmap = bmp,
                     rightSpreadBitmap = rightBmp,
-                    pageBitmaps = trimBitmapCache(mergedBitmaps, pageIndex, 10),
+                    pageBitmaps = trimBitmapCache(mergedBitmaps, pageIndex, 16),
+                    zoomedPageIndex = if (clearCache) null else it.zoomedPageIndex,
+                    zoomedPageWidthPx = if (clearCache) 0 else it.zoomedPageWidthPx,
+                    zoomedPageBitmap = if (clearCache) null else it.zoomedPageBitmap,
+                    zoomedPageTile = if (clearCache) null else it.zoomedPageTile,
                     currentPageText = pageText,
                     parsedTextPages = emptyList(),
                     pageWordBoxes = cachedBoxes.orEmpty(),
@@ -938,6 +1106,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (pageIndex + 1 < doc.pageCount) requestPageBitmap(pageIndex + 1)
+            if (pageIndex + 2 < doc.pageCount) requestPageBitmap(pageIndex + 2)
             if (pageIndex - 1 >= 0) requestPageBitmap(pageIndex - 1)
             if (bmp != null && cachedBoxes == null) {
                 viewModelScope.launch {
@@ -1047,43 +1216,47 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun onPdfWordLongPress(pageIndex: Int, xNorm: Float, yNorm: Float) {
         viewModelScope.launch {
-            val rs = _readerState.value
-            if (rs.activeToolSection != ReaderToolSection.NONE || rs.activeTool != EditorToolMode.NONE) return@launch
-            val orderedWords = ensureOrderedSelectionWordsForPage(pageIndex)
-            if (orderedWords.isEmpty()) return@launch
+            try {
+                val rs = _readerState.value
+                if (rs.activeToolSection != ReaderToolSection.NONE || rs.activeTool != EditorToolMode.NONE) return@launch
+                val orderedWords = ensureOrderedSelectionWordsForPage(pageIndex)
+                if (orderedWords.isEmpty()) return@launch
 
-            val padX = 0.020f
-            val padY = 0.018f
-            val directIdx = orderedWords.indices.firstOrNull { i ->
-                val b = orderedWords[i]
-                xNorm in (b.leftNorm - padX)..(b.rightNorm + padX) &&
-                    yNorm in (b.topNorm - padY)..(b.bottomNorm + padY)
-            }
-            val hitIdx = directIdx ?: orderedWords.indices.minByOrNull { i ->
-                val b = orderedWords[i]
-                val cx = (b.leftNorm + b.rightNorm) / 2f
-                val cy = (b.topNorm + b.bottomNorm) / 2f
-                val dx = (xNorm - cx) * 0.7f
-                val dy = (yNorm - cy) * 1.4f
-                dx * dx + dy * dy
-            }?.takeIf { i ->
-                val b = orderedWords[i]
-                val cx = (b.leftNorm + b.rightNorm) / 2f
-                val cy = (b.topNorm + b.bottomNorm) / 2f
-                kotlin.math.abs(xNorm - cx) <= 0.11f && kotlin.math.abs(yNorm - cy) <= 0.045f
-            } ?: return@launch
+                val padX = 0.020f
+                val padY = 0.018f
+                val directIdx = orderedWords.indices.firstOrNull { i ->
+                    val b = orderedWords[i]
+                    xNorm in (b.leftNorm - padX)..(b.rightNorm + padX) &&
+                        yNorm in (b.topNorm - padY)..(b.bottomNorm + padY)
+                }
+                val hitIdx = directIdx ?: orderedWords.indices.minByOrNull { i ->
+                    val b = orderedWords[i]
+                    val cx = (b.leftNorm + b.rightNorm) / 2f
+                    val cy = (b.topNorm + b.bottomNorm) / 2f
+                    val dx = (xNorm - cx) * 0.7f
+                    val dy = (yNorm - cy) * 1.4f
+                    dx * dx + dy * dy
+                }?.takeIf { i ->
+                    val b = orderedWords[i]
+                    val cx = (b.leftNorm + b.rightNorm) / 2f
+                    val cy = (b.topNorm + b.bottomNorm) / 2f
+                    kotlin.math.abs(xNorm - cx) <= 0.11f && kotlin.math.abs(yNorm - cy) <= 0.045f
+                } ?: return@launch
 
-            val hit = orderedWords[hitIdx]
-            _wordLookup.value = null
-            _readerState.update {
-                it.copy(
-                    selectedWordBox = hit,
-                    selectedWordPageIndex = pageIndex,
-                    selectedPageWords = orderedWords,
-                    selectedWordStartIndex = hitIdx,
-                    selectedWordEndIndex = hitIdx,
-                    showWordActionMenu = true
-                )
+                val hit = orderedWords[hitIdx]
+                _wordLookup.value = null
+                _readerState.update {
+                    it.copy(
+                        selectedWordBox = hit,
+                        selectedWordPageIndex = pageIndex,
+                        selectedPageWords = orderedWords,
+                        selectedWordStartIndex = hitIdx,
+                        selectedWordEndIndex = hitIdx,
+                        showWordActionMenu = true
+                    )
+                }
+            } catch (_: Throwable) {
+                // Keep reader responsive if OCR or bitmap rendering fails transiently
             }
         }
     }
@@ -1097,10 +1270,13 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             return PdfCoreEngine.sortWordsInReadingOrder(existing.filter { it.word.isNotBlank() })
         }
         val doc = repository.getDocumentById(docId)
-        val targetBmp: Bitmap = rs.pageBitmaps[pageIndex]
-            ?: (if (doc != null && pageIndex == doc.currentPage) rs.currentPageBitmap else null)
+        val cachedBmp = rs.pageBitmaps[pageIndex]?.takeIf { !it.isRecycled }
+            ?: (if (doc != null && pageIndex == doc.currentPage) rs.currentPageBitmap?.takeIf { !it.isRecycled } else null)
+        val targetBmp: Bitmap = cachedBmp
             ?: doc?.takeIf { it.format == DocFormat.PDF.name }?.let {
-                renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, it), pageIndex, targetWidthPx = 1080)
+                runCatching {
+                    renderPageWithSettings(PdfCoreEngine.getCleanSourcePdfFile(appContext, it), pageIndex, targetWidthPx = 1080)
+                }.getOrNull()?.takeIf { bmp -> !bmp.isRecycled }
             }
             ?: return emptyList()
         val detected = PdfCoreEngine.detectWordBoundingBoxes(targetBmp, includeAllTokens = true)
@@ -1144,9 +1320,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun adjustWordSelection(adjustStart: Boolean, delta: Int) {
         _readerState.update { rs ->
             val words = rs.selectedPageWords
-            val curStart = rs.selectedWordStartIndex ?: return@update rs
-            val curEnd = rs.selectedWordEndIndex ?: return@update rs
+            val rawStart = rs.selectedWordStartIndex ?: return@update rs
+            val rawEnd = rs.selectedWordEndIndex ?: return@update rs
             if (words.isEmpty()) return@update rs
+            val curStart = minOf(rawStart, rawEnd).coerceIn(0, words.lastIndex)
+            val curEnd = maxOf(rawStart, rawEnd).coerceIn(curStart, words.lastIndex)
             val nextStart = if (adjustStart) (curStart + delta).coerceIn(0, curEnd) else curStart
             val nextEnd = if (!adjustStart) (curEnd + delta).coerceIn(curStart, words.lastIndex) else curEnd
             rs.copy(
@@ -1163,9 +1341,11 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun expandWordSelectionToSentence() {
         _readerState.update { rs ->
             val words = rs.selectedPageWords
-            val curStart = rs.selectedWordStartIndex ?: return@update rs
-            val curEnd = rs.selectedWordEndIndex ?: return@update rs
+            val rawStart = rs.selectedWordStartIndex ?: return@update rs
+            val rawEnd = rs.selectedWordEndIndex ?: return@update rs
             if (words.isEmpty()) return@update rs
+            val curStart = minOf(rawStart, rawEnd).coerceIn(0, words.lastIndex)
+            val curEnd = maxOf(rawStart, rawEnd).coerceIn(curStart, words.lastIndex)
             val sentenceEndRegex = Regex("[.!?][\"'”’)\\]]*$")
             var s = curStart
             while (s > 0 && !sentenceEndRegex.containsMatchIn(words[s - 1].word.trim())) {
@@ -1194,33 +1374,38 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         val lineRects = rs.selectedWordLineBoxes
         if (lineRects.isEmpty()) return
         val markupColor = when (type) {
-            AnnotationType.HIGHLIGHT -> 0xCCFFCA00L
+            AnnotationType.HIGHLIGHT -> 0xFFFFD600L
             AnnotationType.UNDERLINE -> 0xFF008A45L
             AnnotationType.STRIKETHROUGH -> 0xFFE61919L
             else -> rs.activeColorArgb
         }
         viewModelScope.launch {
-            val groupTag = "grp:${System.currentTimeMillis()}"
-            lineRects.forEach { box ->
-                val wNorm = (box.rightNorm - box.leftNorm).coerceIn(0.012f, 0.98f)
-                val hNorm = (box.bottomNorm - box.topNorm).coerceIn(0.010f, 0.16f)
-                repository.insertAnnotation(
-                    AnnotationEntity(
-                        documentId = docId,
-                        pageIndex = targetPage,
-                        type = type.name,
-                        colorArgb = markupColor,
-                        xNorm = box.leftNorm.coerceIn(0f, 0.98f),
-                        yNorm = box.topNorm.coerceIn(0f, 0.98f),
-                        widthNorm = wNorm,
-                        heightNorm = hNorm,
-                        textContent = box.word,
-                        extraPathOrLabel = groupTag
+            try {
+                val groupTag = "grp:${System.currentTimeMillis()}"
+                lineRects.forEach { box ->
+                    val wNorm = (box.rightNorm - box.leftNorm).coerceIn(0.012f, 0.98f)
+                    val hNorm = (box.bottomNorm - box.topNorm).coerceIn(0.010f, 0.16f)
+                    repository.insertAnnotation(
+                        AnnotationEntity(
+                            documentId = docId,
+                            pageIndex = targetPage,
+                            type = type.name,
+                            colorArgb = markupColor,
+                            xNorm = box.leftNorm.coerceIn(0f, 0.98f),
+                            yNorm = box.topNorm.coerceIn(0f, 0.98f),
+                            widthNorm = wNorm,
+                            heightNorm = hNorm,
+                            textContent = box.word,
+                            extraPathOrLabel = groupTag
+                        )
                     )
-                )
+                }
+                scheduleAutoSaveActivePdf(docId)
+            } catch (_: Throwable) {
+                emitMessage("Could not apply markup.")
+            } finally {
+                dismissWordActionMenu()
             }
-            scheduleAutoSaveActivePdf(docId)
-            dismissWordActionMenu()
         }
     }
 
@@ -1973,7 +2158,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             ReaderToolSection.FILL_SIGN -> EditorToolMode.FORM_FIELD
         }
         val defaultColor = when (section) {
-            ReaderToolSection.HIGHLIGHT -> 0xCCFFCA00L
+            ReaderToolSection.HIGHLIGHT -> 0xFFFFD600L
             ReaderToolSection.DRAW -> 0xFFE61919L
             ReaderToolSection.FILL_SIGN -> 0xFF18181BL
             ReaderToolSection.EDIT_PDF -> 0xFF18181BL
@@ -2433,13 +2618,13 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             val currentAlpha = (cur.activeColorArgb ushr 24) and 0xFFL
             val smartColor = when (tool) {
                 EditorToolMode.HIGHLIGHT -> {
-                    if (currentAlpha == 0xFFL) 0xCCFFCA00L else cur.activeColorArgb
+                    if (currentAlpha == 0xFFL && cur.activeColorArgb != 0xFFFFD600L) 0xFFFFD600L else cur.activeColorArgb
                 }
                 EditorToolMode.UNDERLINE -> {
-                    if (cur.activeColorArgb == 0xCCFFCA00L || cur.activeColorArgb == 0x88FDE047L) 0xFF008A45L else cur.activeColorArgb
+                    if (cur.activeColorArgb == 0xFFFFD600L || cur.activeColorArgb == 0xCCFFCA00L || cur.activeColorArgb == 0x88FDE047L) 0xFF008A45L else cur.activeColorArgb
                 }
                 EditorToolMode.STRIKETHROUGH -> {
-                    if (cur.activeColorArgb == 0xCCFFCA00L || cur.activeColorArgb == 0x88FDE047L) 0xFFE61919L else cur.activeColorArgb
+                    if (cur.activeColorArgb == 0xFFFFD600L || cur.activeColorArgb == 0xCCFFCA00L || cur.activeColorArgb == 0x88FDE047L) 0xFFE61919L else cur.activeColorArgb
                 }
                 EditorToolMode.FREEHAND, EditorToolMode.SHAPE_BOX, EditorToolMode.SHAPE_CIRCLE, EditorToolMode.SHAPE_ARROW -> {
                     if (currentAlpha < 0xC0L) 0xFFE61919L else cur.activeColorArgb
@@ -2489,40 +2674,48 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         overrideColorArgb: Long? = null
     ) {
         viewModelScope.launch {
-            val docId = _readerState.value.activeDocId ?: return@launch
-            val doc = repository.getDocumentById(docId) ?: return@launch
-            val targetPage = if (pageIndex >= 0) pageIndex else doc.currentPage
-            repository.insertAnnotation(
-                AnnotationEntity(
-                    documentId = docId,
-                    pageIndex = targetPage,
-                    type = type.name,
-                    colorArgb = overrideColorArgb ?: _readerState.value.activeColorArgb,
-                    xNorm = xNorm.coerceIn(0f, 0.96f),
-                    yNorm = yNorm.coerceIn(0f, 0.96f),
-                    widthNorm = widthNorm.coerceIn(0.03f, 0.96f),
-                    heightNorm = heightNorm.coerceIn(0.018f, 0.92f),
-                    strokePointsJson = strokePointsJson,
-                    textContent = textContent,
-                    extraPathOrLabel = extraPathOrLabel
+            try {
+                val docId = _readerState.value.activeDocId ?: return@launch
+                val doc = repository.getDocumentById(docId) ?: return@launch
+                val targetPage = if (pageIndex >= 0) pageIndex else doc.currentPage
+                repository.insertAnnotation(
+                    AnnotationEntity(
+                        documentId = docId,
+                        pageIndex = targetPage,
+                        type = type.name,
+                        colorArgb = overrideColorArgb ?: _readerState.value.activeColorArgb,
+                        xNorm = xNorm.coerceIn(0f, 0.96f),
+                        yNorm = yNorm.coerceIn(0f, 0.96f),
+                        widthNorm = widthNorm.coerceIn(0.03f, 0.96f),
+                        heightNorm = heightNorm.coerceIn(0.018f, 0.92f),
+                        strokePointsJson = strokePointsJson,
+                        textContent = textContent,
+                        extraPathOrLabel = extraPathOrLabel
+                    )
                 )
-            )
-            if (type in setOf(AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKETHROUGH)) {
-                scheduleAutoSaveActivePdf(docId)
+                if (type in setOf(AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKETHROUGH, AnnotationType.STICKY_NOTE)) {
+                    scheduleAutoSaveActivePdf(docId)
+                }
+            } catch (_: Throwable) {
+                emitMessage("Could not save annotation.")
             }
         }
     }
 
     fun updateAnnotation(annotation: AnnotationEntity) {
         viewModelScope.launch {
-            repository.updateAnnotation(
-                annotation.copy(
-                    xNorm = annotation.xNorm.coerceIn(0f, 0.96f),
-                    yNorm = annotation.yNorm.coerceIn(0f, 0.96f),
-                    widthNorm = annotation.widthNorm.coerceIn(0.03f, 0.96f),
-                    heightNorm = annotation.heightNorm.coerceIn(0.018f, 0.92f)
+            try {
+                repository.updateAnnotation(
+                    annotation.copy(
+                        xNorm = annotation.xNorm.coerceIn(0f, 0.96f),
+                        yNorm = annotation.yNorm.coerceIn(0f, 0.96f),
+                        widthNorm = annotation.widthNorm.coerceIn(0.03f, 0.96f),
+                        heightNorm = annotation.heightNorm.coerceIn(0.018f, 0.92f)
+                    )
                 )
-            )
+            } catch (_: Throwable) {
+                // Ignore transient DB update failure
+            }
         }
     }
 
@@ -3374,8 +3567,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
             }
             val wordBoxes = if (bmp != null) {
                 val cacheKey = docId to pageIdx
-                wordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp).also { detectedWords ->
-                    wordBoxCache[cacheKey] = detectedWords
+                markupWordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp, includeAllTokens = true).also { detectedWords ->
+                    markupWordBoxCache[cacheKey] = detectedWords
                     if (detectedWords.isNotEmpty()) {
                         _readerState.update { rs ->
                             if (rs.activeDocId == docId) {
@@ -3516,8 +3709,8 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
 
             val wordBoxes = if (bmp != null) {
                 val cacheKey = docId to pageIdx
-                wordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp).also { detectedWords ->
-                    wordBoxCache[cacheKey] = detectedWords
+                markupWordBoxCache[cacheKey] ?: PdfCoreEngine.detectWordBoundingBoxes(bmp, includeAllTokens = true).also { detectedWords ->
+                    markupWordBoxCache[cacheKey] = detectedWords
                     if (detectedWords.isNotEmpty()) {
                         _readerState.update { rs ->
                             if (rs.activeDocId == docId) {

@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
@@ -150,34 +151,152 @@ data class SampledPdfEditTarget(
     val recognizedFont: RecognizedPdfFont? = null
 )
 
+data class CommentBubbleStyle(
+    val scale: Float = 1.0f,
+    val maxWidthNorm: Float = 0.54f
+) {
+    fun toJson(): String = JSONObject().apply {
+        put("cb_s", scale.coerceIn(0.65f, 2.1f).toDouble())
+        put("cb_w", maxWidthNorm.coerceIn(0.22f, 0.88f).toDouble())
+    }.toString()
+
+    companion object {
+        fun fromJson(raw: String?): CommentBubbleStyle {
+            if (raw.isNullOrBlank() || !raw.trimStart().startsWith("{")) return CommentBubbleStyle()
+            return try {
+                val obj = JSONObject(raw)
+                CommentBubbleStyle(
+                    scale = obj.optDouble("cb_s", 1.0).toFloat().coerceIn(0.65f, 2.1f),
+                    maxWidthNorm = obj.optDouble("cb_w", 0.54).toFloat().coerceIn(0.22f, 0.88f)
+                )
+            } catch (_: Exception) {
+                CommentBubbleStyle()
+            }
+        }
+    }
+}
+
 object PdfCoreEngine {
+
+    private val rendererLock = Any()
+    private var cachedRendererPath: String? = null
+    private var cachedRendererLastModified: Long = -1L
+    private var cachedRendererLength: Long = -1L
+    private var cachedPfd: ParcelFileDescriptor? = null
+    private var cachedRenderer: PdfRenderer? = null
+
+    private fun closeCachedRendererLocked() {
+        runCatching { cachedRenderer?.close() }
+        runCatching { cachedPfd?.close() }
+        cachedRenderer = null
+        cachedPfd = null
+        cachedRendererPath = null
+        cachedRendererLastModified = -1L
+        cachedRendererLength = -1L
+    }
+
+    fun invalidateRendererCache(file: File? = null) {
+        synchronized(rendererLock) {
+            if (file == null || cachedRendererPath == file.absolutePath) {
+                closeCachedRendererLocked()
+            }
+        }
+    }
+
+    private inline fun <T> withCachedRenderer(file: File, block: (PdfRenderer) -> T): T? {
+        if (!file.exists()) return null
+        val path = file.absolutePath
+        val lastMod = file.lastModified()
+        val length = file.length()
+        synchronized(rendererLock) {
+            val needsReopen = cachedRenderer == null ||
+                cachedRendererPath != path ||
+                cachedRendererLastModified != lastMod ||
+                cachedRendererLength != length
+            if (needsReopen) {
+                closeCachedRendererLocked()
+                val pfd = try {
+                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                } catch (_: Exception) {
+                    return null
+                }
+                val renderer = try {
+                    PdfRenderer(pfd)
+                } catch (_: Exception) {
+                    runCatching { pfd.close() }
+                    return null
+                }
+                cachedPfd = pfd
+                cachedRenderer = renderer
+                cachedRendererPath = path
+                cachedRendererLastModified = lastMod
+                cachedRendererLength = length
+            }
+            val renderer = cachedRenderer ?: return null
+            return try {
+                block(renderer)
+            } catch (_: Exception) {
+                closeCachedRendererLocked()
+                null
+            }
+        }
+    }
 
     suspend fun detectWordBoundingBoxes(
         bitmap: Bitmap,
         includeAllTokens: Boolean = false
     ): List<WordBoundingBox> = withContext(Dispatchers.Default) {
-        val primary = runWordBoxOcrPass(bitmap, includeAllTokens)
-        if (primary.isNotEmpty() || !includeAllTokens) {
-            return@withContext primary
+        if (bitmap.isRecycled || bitmap.width < 8 || bitmap.height < 8) {
+            return@withContext emptyList()
         }
-        // Pass 2: Non-OCR / low-contrast scanned PDFs — boost contrast and retry ML Kit OCR!
-        val boosted = try {
-            boostScanContrast(bitmap)
-        } catch (_: Exception) {
-            null
-        }
-        val secondPass = if (boosted != null) {
-            try {
-                runWordBoxOcrPass(boosted, includeAllTokens = true)
-            } finally {
-                boosted.recycle()
+        val safeBmp = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                bitmap.config == Bitmap.Config.HARDWARE
+            ) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                bitmap
             }
-        } else emptyList()
-        if (secondPass.isNotEmpty()) {
-            return@withContext secondPass
+        } catch (_: Throwable) {
+            return@withContext emptyList()
+        } ?: return@withContext emptyList()
+
+        try {
+            val primary = runWordBoxOcrPass(safeBmp, includeAllTokens)
+            if (primary.isNotEmpty() || !includeAllTokens) {
+                return@withContext primary
+            }
+            // Pass 2: Non-OCR / low-contrast scanned PDFs — boost contrast and retry ML Kit OCR!
+            val boosted = try {
+                if (!safeBmp.isRecycled) boostScanContrast(safeBmp) else null
+            } catch (_: Throwable) {
+                null
+            }
+            val secondPass = if (boosted != null) {
+                try {
+                    runWordBoxOcrPass(boosted, includeAllTokens = true)
+                } catch (_: Throwable) {
+                    emptyList()
+                } finally {
+                    if (!boosted.isRecycled) boosted.recycle()
+                }
+            } else emptyList()
+            if (secondPass.isNotEmpty()) {
+                return@withContext secondPass
+            }
+            // Pass 3: Optical dark-ink text-line & word detector for non-Latin/scanned image PDFs (ignores blank space & large photos)
+            try {
+                if (!safeBmp.isRecycled) detectInkWordBoxesFallback(safeBmp) else emptyList()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            if (safeBmp !== bitmap && !safeBmp.isRecycled) {
+                safeBmp.recycle()
+            }
         }
-        // Pass 3: Optical dark-ink text-line & word detector for non-Latin/scanned image PDFs (ignores blank space & large photos)
-        detectInkWordBoxesFallback(bitmap)
     }
 
     private fun detectInkWordBoxesFallback(bitmap: Bitmap): List<WordBoundingBox> {
@@ -320,47 +439,65 @@ object PdfCoreEngine {
         bitmap: Bitmap,
         includeAllTokens: Boolean
     ): List<WordBoundingBox> {
+        if (bitmap.isRecycled || bitmap.width < 8 || bitmap.height < 8) return emptyList()
         val w = bitmap.width.toFloat().coerceAtLeast(1f)
         val h = bitmap.height.toFloat().coerceAtLeast(1f)
         return suspendCancellableCoroutine { cont ->
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            val image = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    val boxes = mutableListOf<WordBoundingBox>()
-                    for (block in visionText.textBlocks) {
-                        for (line in block.lines) {
-                            for (element in line.elements) {
-                                val box = element.boundingBox ?: continue
-                                val raw = element.text.trim()
-                                if (raw.isEmpty()) continue
-                                val keep = if (includeAllTokens) {
-                                    true
-                                } else {
-                                    val alpha = raw.replace(Regex("[^a-zA-Z]"), "")
-                                    alpha.length >= 2
-                                }
-                                if (keep) {
-                                    boxes.add(
-                                        WordBoundingBox(
-                                            word = raw,
-                                            leftNorm = (box.left / w).coerceIn(0f, 1f),
-                                            topNorm = (box.top / h).coerceIn(0f, 1f),
-                                            rightNorm = (box.right / w).coerceIn(0f, 1f),
-                                            bottomNorm = (box.bottom / h).coerceIn(0f, 1f)
+            val recognizer = try {
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            } catch (_: Throwable) {
+                if (cont.isActive) cont.resume(emptyList())
+                return@suspendCancellableCoroutine
+            }
+            cont.invokeOnCancellation {
+                runCatching { recognizer.close() }
+            }
+            try {
+                val image = InputImage.fromBitmap(bitmap, 0)
+                recognizer.process(image)
+                    .addOnSuccessListener { visionText ->
+                        val boxes = mutableListOf<WordBoundingBox>()
+                        for (block in visionText.textBlocks) {
+                            for (line in block.lines) {
+                                for (element in line.elements) {
+                                    val box = element.boundingBox ?: continue
+                                    val raw = element.text.trim()
+                                    if (raw.isEmpty()) continue
+                                    val keep = if (includeAllTokens) {
+                                        true
+                                    } else {
+                                        val alpha = raw.replace(Regex("[^a-zA-Z]"), "")
+                                        alpha.length >= 2
+                                    }
+                                    if (keep) {
+                                        boxes.add(
+                                            WordBoundingBox(
+                                                word = raw,
+                                                leftNorm = (box.left / w).coerceIn(0f, 1f),
+                                                topNorm = (box.top / h).coerceIn(0f, 1f),
+                                                rightNorm = (box.right / w).coerceIn(0f, 1f),
+                                                bottomNorm = (box.bottom / h).coerceIn(0f, 1f)
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
+                        runCatching { recognizer.close() }
+                        if (cont.isActive) cont.resume(boxes)
                     }
-                    recognizer.close()
-                    if (cont.isActive) cont.resume(boxes)
-                }
-                .addOnFailureListener {
-                    recognizer.close()
-                    if (cont.isActive) cont.resume(emptyList())
-                }
+                    .addOnFailureListener {
+                        runCatching { recognizer.close() }
+                        if (cont.isActive) cont.resume(emptyList())
+                    }
+                    .addOnCanceledListener {
+                        runCatching { recognizer.close() }
+                        if (cont.isActive) cont.resume(emptyList())
+                    }
+            } catch (_: Throwable) {
+                runCatching { recognizer.close() }
+                if (cont.isActive) cont.resume(emptyList())
+            }
         }
     }
 
@@ -718,10 +855,12 @@ object PdfCoreEngine {
             FileOutputStream(tmpFile).use { outDoc.writeTo(it) }
             outDoc.close()
 
+            invalidateRendererCache(destFile)
             if (!tmpFile.renameTo(destFile)) {
                 tmpFile.copyTo(destFile, overwrite = true)
                 tmpFile.delete()
             }
+            invalidateRendererCache(destFile)
             destFile.length()
         } catch (_: Exception) {
             runCatching { outDoc.close() }
@@ -741,13 +880,7 @@ object PdfCoreEngine {
 
     suspend fun getPdfPageCount(file: File): Int = withContext(Dispatchers.IO) {
         if (!file.exists()) return@withContext 0
-        try {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer -> renderer.pageCount }
-            }
-        } catch (_: Exception) {
-            0
-        }
+        withCachedRenderer(file) { renderer -> renderer.pageCount } ?: 0
     }
 
     suspend fun renderPdfPage(
@@ -759,32 +892,87 @@ object PdfCoreEngine {
         sepiaTint: Boolean = false
     ): Bitmap? = withContext(Dispatchers.IO) {
         if (!file.exists()) return@withContext null
-        try {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withContext null
-                    renderer.openPage(pageIndex).use { page ->
-                        val scale = targetWidthPx.toFloat() / max(1, page.width)
-                        val w = max(1, (page.width * scale).toInt())
-                        val h = max(1, (page.height * scale).toInt())
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        val bg = if (sepiaTint) Color.parseColor("#F5EDD9") else Color.WHITE
-                        bmp.eraseColor(bg)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                        var processed = bmp
-                        if (autoCropMargins) {
-                            processed = cropWhiteMargins(processed)
-                        }
-                        if (contrastBooster) {
-                            processed = boostScanContrast(processed)
-                        }
-                        processed
-                    }
-                }
+        val clampedTargetWidth = targetWidthPx.coerceIn(120, 2800)
+        val rawBmp = withCachedRenderer(file) { renderer ->
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withCachedRenderer null
+            renderer.openPage(pageIndex).use { page ->
+                val scale = clampedTargetWidth.toFloat() / max(1, page.width)
+                val w = max(1, (page.width * scale).toInt())
+                val h = max(1, (page.height * scale).toInt())
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val bg = if (sepiaTint) Color.parseColor("#F5EDD9") else Color.WHITE
+                bmp.eraseColor(bg)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
             }
+        } ?: return@withContext null
+
+        try {
+            var processed = rawBmp
+            if (autoCropMargins) {
+                processed = cropWhiteMargins(processed)
+            }
+            if (contrastBooster) {
+                processed = boostScanContrast(processed)
+            }
+            processed
         } catch (_: Exception) {
-            null
+            rawBmp
+        }
+    }
+
+    /**
+     * Renders only the visible normalized sub-region of a PDF page directly from vector paths
+     * using a strictly isotropic (uniform) scale so zoomed text stays razor-sharp with zero distortion.
+     */
+    suspend fun renderPdfPageRegion(
+        file: File,
+        pageIndex: Int,
+        normLeft: Float,
+        normTop: Float,
+        normRight: Float,
+        normBottom: Float,
+        outWidthPx: Int,
+        outHeightPx: Int,
+        contrastBooster: Boolean = false,
+        sepiaTint: Boolean = false
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        if (!file.exists()) return@withContext null
+        val l = normLeft.coerceIn(0f, 0.999f)
+        val t = normTop.coerceIn(0f, 0.999f)
+        val r = normRight.coerceIn(l + 0.001f, 1f)
+        val b = normBottom.coerceIn(t + 0.001f, 1f)
+        val maxW = outWidthPx.coerceIn(64, 2400).toFloat()
+        val maxH = outHeightPx.coerceIn(64, 2800).toFloat()
+
+        val rawBmp = withCachedRenderer(file) { renderer ->
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withCachedRenderer null
+            renderer.openPage(pageIndex).use { page ->
+                val pageW = max(1, page.width).toFloat()
+                val pageH = max(1, page.height).toFloat()
+                val regionW = ((r - l) * pageW).coerceAtLeast(1f)
+                val regionH = ((b - t) * pageH).coerceAtLeast(1f)
+                // Strictly uniform scale on X & Y guarantees zero horizontal/vertical text distortion
+                val scale = minOf(maxW / regionW, maxH / regionH)
+                val bmpW = max(1, kotlin.math.round(regionW * scale).toInt()).coerceAtMost(2400)
+                val bmpH = max(1, kotlin.math.round(regionH * scale).toInt()).coerceAtMost(2800)
+
+                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                val bg = if (sepiaTint) Color.parseColor("#F5EDD9") else Color.WHITE
+                bmp.eraseColor(bg)
+                val matrix = Matrix().apply {
+                    postTranslate(-l * pageW, -t * pageH)
+                    postScale(scale, scale)
+                }
+                page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
+            }
+        } ?: return@withContext null
+
+        try {
+            if (contrastBooster) boostScanContrast(rawBmp) else rawBmp
+        } catch (_: Exception) {
+            rawBmp
         }
     }
 
@@ -1025,12 +1213,16 @@ object PdfCoreEngine {
 
         when (type) {
             AnnotationType.HIGHLIGHT -> {
+                val r = Color.red(colorInt)
+                val g = Color.green(colorInt)
+                val b = Color.blue(colorInt)
+                val isYellow = r >= 225 && g >= 185 && b <= 115
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = colorInt
                     style = Paint.Style.FILL
                     xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+                    color = if (isYellow) Color.parseColor("#FFD600") else colorInt
                 }
-                canvas.drawRoundRect(rect, 2f, 2f, p)
+                canvas.drawRect(rect, p)
             }
             AnnotationType.UNDERLINE -> {
                 val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1086,37 +1278,103 @@ object PdfCoreEngine {
                 canvas.drawLine(rect.right, rect.bottom, x1.toFloat(), y1.toFloat(), p)
                 canvas.drawLine(rect.right, rect.bottom, x2.toFloat(), y2.toFloat(), p)
             }
-            AnnotationType.SHAPE_CALLOUT, AnnotationType.STICKY_NOTE, AnnotationType.TEXT_BOX, AnnotationType.FORM_FIELD, AnnotationType.EDIT_TEXT -> {
+            AnnotationType.STICKY_NOTE, AnnotationType.SHAPE_CALLOUT -> {
+                val pageW = w.coerceAtLeast(100f)
+                val pageH = h.coerceAtLeast(100f)
+                val bubbleStyle = CommentBubbleStyle.fromJson(ann.extraPathOrLabel)
+                val txt = ann.textContent.ifBlank { ann.extraPathOrLabel.takeIf { !it.trimStart().startsWith("{") }.orEmpty() }.trim()
+                if (txt.isNotEmpty()) {
+                    val fontPt = (10.5f * bubbleStyle.scale).coerceIn(7f, 26f)
+                    val padX = (9f * bubbleStyle.scale).coerceIn(6f, 20f)
+                    val padY = (6f * bubbleStyle.scale).coerceIn(4f, 14f)
+                    val tailH = (8f * bubbleStyle.scale).coerceIn(5f, 16f)
+                    val cornerR = (10f * bubbleStyle.scale).coerceIn(6f, 18f)
+                    val maxContentW = ((pageW * bubbleStyle.maxWidthNorm) - padX * 2f).toInt().coerceIn(56, (pageW * 0.86f).toInt().coerceAtLeast(60))
+
+                    val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#181C24")
+                        textSize = fontPt
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+                    }
+                    val tempLayout = StaticLayout.Builder.obtain(txt, 0, txt.length, textPaint, maxContentW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .build()
+                    var measuredTextW = 0f
+                    for (lineIdx in 0 until tempLayout.lineCount) {
+                        measuredTextW = max(measuredTextW, tempLayout.getLineWidth(lineIdx))
+                    }
+                    val actualContentW = measuredTextW.toInt().coerceIn(28, maxContentW)
+                    val finalLayout = StaticLayout.Builder.obtain(txt, 0, txt.length, textPaint, actualContentW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .build()
+
+                    val bubbleW = actualContentW + padX * 2f
+                    val bubbleH = finalLayout.height + padY * 2f
+                    val anchorX = (ann.xNorm * pageW).coerceIn(6f, pageW - 6f)
+                    val anchorY = (ann.yNorm * pageH).coerceIn(6f, pageH - 6f)
+                    val bLeft = (anchorX - bubbleW * 0.18f).coerceIn(6f, (pageW - bubbleW - 6f).coerceAtLeast(6f))
+                    val bTop = (anchorY - bubbleH - tailH).coerceIn(6f, (pageH - bubbleH - tailH - 6f).coerceAtLeast(6f))
+                    val bRect = RectF(bLeft, bTop, bLeft + bubbleW, bTop + bubbleH)
+
+                    val baseFillColor = if (type == AnnotationType.STICKY_NOTE) {
+                        Color.argb(175, 255, 251, 235) // Translucent comic cream-yellow
+                    } else {
+                        Color.argb(170, 224, 242, 254) // Translucent comic sky tint
+                    }
+                    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = baseFillColor
+                        style = Paint.Style.FILL
+                    }
+                    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(210, 30, 41, 59)
+                        style = Paint.Style.STROKE
+                        strokeWidth = (1.35f * bubbleStyle.scale).coerceIn(1f, 2.6f)
+                        strokeJoin = Paint.Join.ROUND
+                    }
+
+                    // Comic speech bubble body + crisp speech tail pointing toward anchor
+                    val tailBaseX = anchorX.coerceIn(bRect.left + cornerR + 4f, (bRect.right - cornerR - 10f).coerceAtLeast(bRect.left + cornerR + 4f))
+                    val tailW = (10f * bubbleStyle.scale).coerceIn(6f, 18f)
+                    val bubblePath = Path().apply {
+                        addRoundRect(bRect, cornerR, cornerR, Path.Direction.CW)
+                    }
+                    val tailPath = Path().apply {
+                        moveTo(tailBaseX, bRect.bottom - 1f)
+                        lineTo((tailBaseX - tailW * 0.35f).coerceIn(4f, pageW - 4f), bRect.bottom + tailH)
+                        lineTo((tailBaseX + tailW).coerceAtMost(bRect.right - cornerR * 0.5f), bRect.bottom - 1f)
+                        close()
+                    }
+                    canvas.drawPath(bubblePath, fillPaint)
+                    canvas.drawPath(tailPath, fillPaint)
+                    canvas.drawPath(bubblePath, borderPaint)
+                    canvas.drawLine(
+                        tailBaseX, bRect.bottom,
+                        (tailBaseX - tailW * 0.35f).coerceIn(4f, pageW - 4f), bRect.bottom + tailH,
+                        borderPaint
+                    )
+                    canvas.drawLine(
+                        (tailBaseX - tailW * 0.35f).coerceIn(4f, pageW - 4f), bRect.bottom + tailH,
+                        (tailBaseX + tailW).coerceAtMost(bRect.right - cornerR * 0.5f), bRect.bottom,
+                        borderPaint
+                    )
+
+                    canvas.save()
+                    canvas.translate(bRect.left + padX, bRect.top + padY)
+                    finalLayout.draw(canvas)
+                    canvas.restore()
+                }
+            }
+            AnnotationType.TEXT_BOX, AnnotationType.FORM_FIELD, AnnotationType.EDIT_TEXT -> {
                 val meta = PdfTextStyleMeta.fromJson(ann.extraPathOrLabel)
-                when {
-                    type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT -> {
-                        val fill = Paint().apply {
-                            color = if (type == AnnotationType.STICKY_NOTE) Color.parseColor("#FEF3C7") else Color.parseColor("#E0ECFF")
-                            style = Paint.Style.FILL
-                        }
-                        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = Color.parseColor("#1B2A4A")
-                            style = Paint.Style.STROKE
-                            strokeWidth = 1.5f
-                        }
-                        canvas.drawRoundRect(rect, 8f, 8f, fill)
-                        canvas.drawRoundRect(rect, 8f, 8f, border)
+                if (type == AnnotationType.EDIT_TEXT || meta.coverBackground) {
+                    val bgPaint = Paint().apply {
+                        color = meta.bgColorArgb or 0xFF000000.toInt()
+                        style = Paint.Style.FILL
                     }
-                    type == AnnotationType.EDIT_TEXT || meta.coverBackground -> {
-                        val bgPaint = Paint().apply {
-                            color = meta.bgColorArgb or 0xFF000000.toInt()
-                            style = Paint.Style.FILL
-                        }
-                        canvas.drawRect(rect, bgPaint)
-                    }
-                    // FORM_FIELD and TEXT_BOX with coverBackground=false stay cleanly transparent on PDF paper!
+                    canvas.drawRect(rect, bgPaint)
                 }
 
-                val inkColor = if (type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT) {
-                    Color.parseColor("#181C24")
-                } else {
-                    colorInt or 0xFF000000.toInt()
-                }
+                val inkColor = colorInt or 0xFF000000.toInt()
                 val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = inkColor
                     textSize = meta.fontSizeSp.coerceIn(7f, 38f)
@@ -1125,8 +1383,8 @@ object PdfCoreEngine {
                 }
                 val txt = ann.textContent.ifBlank { meta.label }
                 if (txt.isNotBlank()) {
-                    val padX = if (type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT) 6f else 2f
-                    val padY = if (type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT) 5f else 1f
+                    val padX = 2f
+                    val padY = 1f
                     val availW = max(40, (rect.width() - padX * 2f).toInt())
                     val layoutAlign = when (meta.alignment.uppercase()) {
                         "CENTER" -> Layout.Alignment.ALIGN_CENTER

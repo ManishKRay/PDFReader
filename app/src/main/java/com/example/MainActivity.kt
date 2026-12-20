@@ -672,7 +672,7 @@ private fun FolioAppShell(
     val hideMainNavBar = destination == MainDestination.READER || isFullScreenActive
 
     val isLightSystemBars = settings.themeMode == AppThemeMode.LIGHT || settings.themeMode == AppThemeMode.SEPIA
-    DisposableEffect(isFullScreenActive, isLightSystemBars) {
+    DisposableEffect(isFullScreenActive, isLightSystemBars, readerState.showWordActionMenu, wordLookup != null) {
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.isAppearanceLightStatusBars = isLightSystemBars
@@ -683,7 +683,9 @@ private fun FolioAppShell(
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
-            controller.show(WindowInsetsCompat.Type.systemBars())
+            if (!isFullScreenActive) {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 
@@ -850,7 +852,14 @@ private fun FolioAppShell(
                             onUnlockPassword = viewModel::unlockDocumentWithPassword,
                             onPinToHome = viewModel::pinDocumentToHomeScreen,
                             onPrint = viewModel::printDocument,
-                            onDelete = viewModel::deleteDocument
+                            onDelete = viewModel::deleteDocument,
+                            allDocuments = allDocs,
+                            onPickImagesToPdf = {
+                                imagesToPdfLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            voiceSearchQuery = voiceSearchQuery,
+                            onConsumeVoiceSearch = { voiceSearchQuery = "" },
+                            onLaunchVoiceSearch = launchVoiceSearch
                         )
 
                         MainDestination.READER -> ReaderWorkspaceScreen(
@@ -879,6 +888,10 @@ private fun FolioAppShell(
                             onAudioSpeedChange = viewModel::setTtsSpeed,
                             onAudioStop = { viewModel.audiobookController.stop() },
                             onRequestPageBitmap = viewModel::requestPageBitmap,
+                            onRequestZoomedPageBitmap = viewModel::requestZoomedPageBitmap,
+                            onClearZoomedPageBitmap = viewModel::clearZoomedPageBitmap,
+                            onRequestZoomedPageTile = viewModel::requestZoomedPageTile,
+                            onClearZoomedPageTile = viewModel::clearZoomedPageTile,
                             onSetPdfScrollMode = viewModel::setPdfScrollMode,
                             onSetPdfColorFilter = viewModel::setPdfColorFilter,
                             onToggleWholeViewTranslation = { viewModel.toggleWholeViewTranslation() },

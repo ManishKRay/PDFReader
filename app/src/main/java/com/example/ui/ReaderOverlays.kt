@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.FormatLineSpacing
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
@@ -752,224 +753,126 @@ internal fun PdfWordSelectionActionMenu(
     onReadAloudFromWord: () -> Unit,
     onDefine: () -> Unit,
     onDismiss: () -> Unit,
+    isFullScreenCompact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    // Sleek dark floating context menu matching Screenshot 1 identically in both full screen and non-full screen
+    val menuBg = Color(0xFF141416)
+    val menuBorder = Color(0xFF2E2E34)
+    val menuDivider = Color(0xFF29292F)
+    val menuInk = Color(0xFFF4F4F5)
+
     Surface(
         modifier = modifier
-            .width(268.dp)
+            .width(226.dp)
             .testTag("pdf_word_action_menu"),
-        shape = FolioDialogShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = RoundedCornerShape(8.dp),
+        color = menuBg,
+        contentColor = menuInk,
         tonalElevation = 0.dp,
-        shadowElevation = 18.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shadowElevation = 22.dp,
+        border = BorderStroke(1.dp, menuBorder)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Selected text preview + sentence expand pill + close
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 4.dp)
-            ) {
-                Text(
-                    text = "“$selectedWord”",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (canExpandStart || canExpandEnd) {
-                    Surface(
-                        onClick = onExpandToSentence,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                        contentColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.testTag("word_menu_sentence_button")
-                    ) {
-                        Text(
-                            text = if (selectedWordCount > 1) "${selectedWordCount}w · Line+" else "Sentence",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(30.dp).testTag("word_menu_dismiss_button")
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Close menu",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            // Increase / Decrease selection controls (works alongside dragging the blue handles on the page)
-            if (canExpandStart || canShrinkStart || canShrinkEnd || canExpandEnd) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    // Left/Start adjustment: + adds previous word, − removes first word
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "Start",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        SelectionStepPill(
-                            icon = Icons.Default.Add,
-                            contentDescription = "Expand selection left",
-                            enabled = canExpandStart,
-                            onClick = onExpandStart,
-                            testTag = "word_sel_expand_start"
-                        )
-                        SelectionStepPill(
-                            icon = Icons.Default.Remove,
-                            contentDescription = "Shrink selection from left",
-                            enabled = canShrinkStart,
-                            onClick = onShrinkStart,
-                            testTag = "word_sel_shrink_start"
-                        )
-                    }
-                    // Right/End adjustment: − removes last word, + adds next word
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "End",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        SelectionStepPill(
-                            icon = Icons.Default.Remove,
-                            contentDescription = "Shrink selection from right",
-                            enabled = canShrinkEnd,
-                            onClick = onShrinkEnd,
-                            testTag = "word_sel_shrink_end"
-                        )
-                        SelectionStepPill(
-                            icon = Icons.Default.Add,
-                            contentDescription = "Expand selection right",
-                            enabled = canExpandEnd,
-                            onClick = onExpandEnd,
-                            testTag = "word_sel_expand_end"
-                        )
-                    }
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-
-            // Quick markup toolbar row: Comment, Highlight, Underline, Strikethrough
+            // Top quick markup icon row: Comment, Highlight, Underline, Strikethrough
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
                     onClick = onComment,
-                    modifier = Modifier.size(44.dp).testTag("word_menu_comment_button")
+                    modifier = Modifier.size(48.dp).testTag("word_menu_comment_button")
                 ) {
                     Icon(
                         Icons.Default.ChatBubbleOutline,
                         contentDescription = "Add comment",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+                        tint = menuInk,
+                        modifier = Modifier.size(21.dp)
                     )
                 }
                 IconButton(
                     onClick = onHighlight,
-                    modifier = Modifier.size(44.dp).testTag("word_menu_highlight_button")
+                    modifier = Modifier.size(48.dp).testTag("word_menu_highlight_button")
                 ) {
                     Icon(
                         Icons.Default.BorderColor,
                         contentDescription = "Highlight text",
-                        tint = Color(0xFFFACC15),
-                        modifier = Modifier.size(20.dp)
+                        tint = Color(0xFFFFD600),
+                        modifier = Modifier.size(21.dp)
                     )
                 }
                 IconButton(
                     onClick = onUnderline,
-                    modifier = Modifier.size(44.dp).testTag("word_menu_underline_button")
+                    modifier = Modifier.size(48.dp).testTag("word_menu_underline_button")
                 ) {
                     Icon(
                         Icons.Default.FormatUnderlined,
                         contentDescription = "Underline text",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+                        tint = menuInk,
+                        modifier = Modifier.size(21.dp)
                     )
                 }
                 IconButton(
                     onClick = onStrikethrough,
-                    modifier = Modifier.size(44.dp).testTag("word_menu_strike_button")
+                    modifier = Modifier.size(48.dp).testTag("word_menu_strike_button")
                 ) {
                     Icon(
                         Icons.Default.FormatStrikethrough,
                         contentDescription = "Strikethrough text",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+                        tint = menuInk,
+                        modifier = Modifier.size(21.dp)
                     )
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(color = menuDivider, thickness = 0.8.dp)
 
-            // Action List: Edit text, Copy text, Search on web, Read aloud, Define
             WordActionMenuRow(
                 icon = Icons.Default.Edit,
                 label = "Edit text",
+                iconTint = menuInk,
+                textColor = menuInk,
                 onClick = onEditText,
                 testTag = "word_menu_edit_text"
             )
             WordActionMenuRow(
                 icon = Icons.Default.ContentCopy,
                 label = "Copy text",
+                iconTint = menuInk,
+                textColor = menuInk,
                 onClick = onCopyText,
                 testTag = "word_menu_copy_text"
             )
             WordActionMenuRow(
-                icon = Icons.Default.Search,
-                label = "Search on web",
-                iconTint = MaterialTheme.colorScheme.primary,
-                textColor = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Medium,
-                onClick = onSearchOnWeb,
-                testTag = "word_menu_search_web"
-            )
-            WordActionMenuRow(
                 icon = Icons.Default.Headphones,
                 label = "Read aloud",
-                iconTint = MaterialTheme.colorScheme.primary,
-                textColor = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold,
+                iconTint = menuInk,
+                textColor = menuInk,
                 onClick = onReadAloudFromWord,
                 testTag = "word_menu_read_aloud"
             )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            HorizontalDivider(color = menuDivider, thickness = 0.8.dp)
+
             WordActionMenuRow(
                 icon = Icons.AutoMirrored.Filled.MenuBook,
                 label = "Define",
+                iconTint = menuInk,
+                textColor = menuInk,
                 onClick = onDefine,
                 testTag = "word_menu_define"
             )
-            Spacer(Modifier.height(4.dp))
+            WordActionMenuRow(
+                icon = Icons.Default.Search,
+                label = "Search on web",
+                iconTint = menuInk.copy(alpha = 0.88f),
+                textColor = menuInk.copy(alpha = 0.92f),
+                onClick = onSearchOnWeb,
+                testTag = "word_menu_search_web"
+            )
         }
     }
 }
@@ -1019,6 +922,7 @@ internal fun AdobeCommentComposerBar(
 ) {
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(60L)
         runCatching { focusRequester.requestFocus() }
     }
     Surface(
@@ -1179,49 +1083,69 @@ internal fun DictionaryPopupCard(
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = lookup.word,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = FolioDialogInputShape,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = lookup.partOfSpeech,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        text = lookup.word,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = FolioDialogInputShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = lookup.partOfSpeech,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                IconButton(
-                    onClick = onSpeak,
-                    modifier = Modifier.size(36.dp).testTag("dictionary_speak_word_button")
+                Spacer(Modifier.width(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End
                 ) {
-                    Icon(
-                        Icons.Default.VolumeUp,
-                        contentDescription = "Pronounce word",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Dismiss dictionary",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    IconButton(
+                        onClick = onSpeak,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("dictionary_speak_word_button")
+                    ) {
+                        Icon(
+                            Icons.Default.VolumeUp,
+                            contentDescription = "Pronounce word",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("dictionary_dismiss_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Dismiss dictionary",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 

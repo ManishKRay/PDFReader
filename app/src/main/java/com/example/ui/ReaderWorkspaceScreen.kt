@@ -140,13 +140,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -155,6 +160,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -189,6 +196,7 @@ import com.example.data.PdfScrollMode
 import com.example.data.SupportedLanguage
 import com.example.data.UserSettings
 import com.example.data.VoiceNoteEntity
+import com.example.engine.CommentBubbleStyle
 import com.example.engine.PdfTextStyleMeta
 import com.example.engine.SampledPdfEditTarget
 import com.example.engine.TranslatedTextBlock
@@ -234,6 +242,10 @@ fun ReaderWorkspaceScreen(
     onAudioSpeedChange: (Float) -> Unit,
     onAudioStop: () -> Unit,
     onRequestPageBitmap: (Int) -> Unit,
+    onRequestZoomedPageBitmap: (Int, Int) -> Unit = { _, _ -> },
+    onClearZoomedPageBitmap: () -> Unit = {},
+    onRequestZoomedPageTile: (Int, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Int, Int) -> Unit = { _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> },
+    onClearZoomedPageTile: () -> Unit = {},
     onSetPdfScrollMode: (PdfScrollMode) -> Unit,
     onSetPdfColorFilter: (PdfColorFilterMode) -> Unit,
     onToggleWholeViewTranslation: () -> Unit,
@@ -408,12 +420,16 @@ fun ReaderWorkspaceScreen(
     val panOffsetXState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
     val panOffsetYState = remember(activeDoc.id) { mutableFloatStateOf(0f) }
     var pdfViewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var viewportBoundsInRoot by remember(activeDoc.id) { mutableStateOf(Rect.Zero) }
+    val pageBoundsInRoot = remember(activeDoc.id) { mutableMapOf<Int, Rect>() }
     val zoomScale = zoomScaleState.floatValue
-    val latestMaxZoom by rememberUpdatedState(settings.maxZoom.coerceIn(2.5f, 6.0f))
+    val latestMaxZoom by rememberUpdatedState(settings.maxZoom.coerceIn(2.5f, 10.0f))
     val resetPdfZoom: () -> Unit = {
         zoomScaleState.floatValue = 1f
         panOffsetXState.floatValue = 0f
         panOffsetYState.floatValue = 0f
+        pageBoundsInRoot.clear()
+        onClearZoomedPageBitmap()
     }
 
     val placeSavedSignaturePreset: (String, Boolean) -> Unit = { presetJson, isInitials ->
@@ -500,12 +516,115 @@ fun ReaderWorkspaceScreen(
     val isInPlacePdfTranslate = readerState.isWholeViewTranslated && isPdfDocument && !readerState.isReflowMode
     val tapVocabEffective = readerState.isTapVocabEnabled && !isAnyToolModeOpen && readerState.activeTool == EditorToolMode.NONE
 
+    val currentTileScrollIndex = when (effectiveScrollMode) {
+        PdfScrollMode.VERTICAL_CONTINUOUS -> verticalListState.firstVisibleItemIndex
+        PdfScrollMode.HORIZONTAL_SWIPE -> pagerState.currentPage
+        else -> activeDoc.currentPage
+    }
+    val currentTileScrollOffset = when (effectiveScrollMode) {
+        PdfScrollMode.VERTICAL_CONTINUOUS -> verticalListState.firstVisibleItemScrollOffset
+        PdfScrollMode.SINGLE_PAGE -> pageScrollState.value
+        PdfScrollMode.HORIZONTAL_SWIPE -> (pagerState.currentPageOffsetFraction * 1000f).toInt()
+        else -> 0
+    }
+    val tileOverlayAllowed = isPdfDocument &&
+        !readerState.isReflowMode &&
+        zoomScale > 1.08f &&
+        !isAnyToolModeOpen &&
+        selectedAnnotationId == null &&
+        pendingNotePlacement == null &&
+        !readerState.showWordActionMenu &&
+        !isDraggingSelectionHandle &&
+        !isInPlacePdfTranslate &&
+        !settings.autoCropMargins &&
+        effectiveScrollMode != PdfScrollMode.BOOK_SPREAD
+
+    LaunchedEffect(
+        activeDoc.id,
+        zoomScale,
+        panOffsetXState.floatValue,
+        panOffsetYState.floatValue,
+        currentTileScrollIndex,
+        currentTileScrollOffset,
+        pdfViewportSize,
+        tileOverlayAllowed,
+        settings.contrastBooster,
+        activeColorFilterMode
+    ) {
+        if (!tileOverlayAllowed || pdfViewportSize.width <= 0 || pdfViewportSize.height <= 0) {
+            if (zoomScale <= 1.06f) {
+                pageBoundsInRoot.clear()
+                onClearZoomedPageBitmap()
+            } else {
+                onClearZoomedPageTile()
+            }
+            return@LaunchedEffect
+        }
+        onClearZoomedPageTile()
+        delay(110L)
+        val vp = viewportBoundsInRoot
+        if (vp.width < 16f || vp.height < 16f) return@LaunchedEffect
+
+        // Pick the page covering the largest area of the visible viewport
+        var bestPageIdx = -1
+        var bestArea = 0f
+        var bestPageRect = Rect.Zero
+        var bestInter = Rect.Zero
+        for ((pIdx, pr) in pageBoundsInRoot.toMap()) {
+            if (pr.width < 16f || pr.height < 16f) continue
+            val il = maxOf(pr.left, vp.left)
+            val it = maxOf(pr.top, vp.top)
+            val ir = minOf(pr.right, vp.right)
+            val ib = minOf(pr.bottom, vp.bottom)
+            if (ir > il + 4f && ib > it + 4f) {
+                val area = (ir - il) * (ib - it)
+                if (area > bestArea) {
+                    bestArea = area
+                    bestPageIdx = pIdx
+                    bestPageRect = pr
+                    bestInter = Rect(il, it, ir, ib)
+                }
+            }
+        }
+        if (bestPageIdx < 0) return@LaunchedEffect
+
+        val nL = ((bestInter.left - bestPageRect.left) / bestPageRect.width).coerceIn(0f, 0.999f)
+        val nT = ((bestInter.top - bestPageRect.top) / bestPageRect.height).coerceIn(0f, 0.999f)
+        val nR = ((bestInter.right - bestPageRect.left) / bestPageRect.width).coerceIn(nL + 0.001f, 1f)
+        val nB = ((bestInter.bottom - bestPageRect.top) / bestPageRect.height).coerceIn(nT + 0.001f, 1f)
+        onRequestZoomedPageTile(
+            bestPageIdx,
+            nL,
+            nT,
+            nR,
+            nB,
+            bestInter.left - vp.left,
+            bestInter.top - vp.top,
+            bestInter.width,
+            bestInter.height,
+            zoomScale,
+            panOffsetXState.floatValue,
+            panOffsetYState.floatValue,
+            currentTileScrollIndex,
+            currentTileScrollOffset
+        )
+    }
+
     LaunchedEffect(isAnyToolModeOpen) {
         if (isAnyToolModeOpen) {
             onDismissWordLookup()
         } else {
-            selectedAnnotationId = null
+            val currentSel = selectedAnnotationId?.let { id -> annotations.firstOrNull { it.id == id } }
+            val isComment = currentSel?.type == AnnotationType.STICKY_NOTE.name ||
+                currentSel?.type == AnnotationType.SHAPE_CALLOUT.name
+            if (!isComment) {
+                selectedAnnotationId = null
+            }
         }
+    }
+
+    BackHandler(enabled = selectedAnnotationId != null && !isAnyToolModeOpen && pendingNotePlacement == null) {
+        selectedAnnotationId = null
     }
 
     BackHandler(enabled = showInPdfSearch && !isAnyToolModeOpen) {
@@ -1393,6 +1512,7 @@ fun ReaderWorkspaceScreen(
                                 .fillMaxSize()
                                 .clipToBounds()
                                 .onSizeChanged { pdfViewportSize = it }
+                                .onGloballyPositioned { viewportBoundsInRoot = it.boundsInRoot() }
                                 .pointerInput(activeDoc.id) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -1533,8 +1653,18 @@ fun ReaderWorkspaceScreen(
                                                 onEnsurePageWordBoxes(pageIdx)
                                             }
                                         }
-                                        val bmp = readerState.pageBitmaps[pageIdx]
+                                        val baseBmp = readerState.pageBitmaps[pageIdx]
                                             ?: if (pageIdx == activeDoc.currentPage) readerState.currentPageBitmap else null
+                                        val bmp = if (
+                                            zoomScale > 1.15f &&
+                                            readerState.zoomedPageIndex == pageIdx &&
+                                            readerState.zoomedPageBitmap != null &&
+                                            !readerState.zoomedPageBitmap.isRecycled
+                                        ) {
+                                            readerState.zoomedPageBitmap
+                                        } else {
+                                            baseBmp
+                                        }
                                         val pageAnns = remember(annotations, pageIdx) {
                                             annotations.filter { it.pageIndex == pageIdx }
                                         }
@@ -1555,6 +1685,8 @@ fun ReaderWorkspaceScreen(
                                             bitmap = bmp,
                                             zoomScale = 1f,
                                             onZoomChange = {},
+                                            trackPageBounds = tileOverlayAllowed,
+                                            onPageBoundsChanged = { idx, rect -> pageBoundsInRoot[idx] = rect },
                                             colorFilter = pdfColorFilter,
                                             colorFilterMode = activeColorFilterMode,
                                             nightWarmth = settings.nightWarmth,
@@ -1568,7 +1700,10 @@ fun ReaderWorkspaceScreen(
                                             isEditModeOpen = isAnyToolModeOpen,
                                             selectedAnnotationId = selectedAnnotationId,
                                             onSelectAnnotationId = { selectedAnnotationId = it },
-                                            annotations = pageAnns,
+                                            annotations = remember(pageAnns, editingCommentAnnotation?.id) {
+                                                val editId = editingCommentAnnotation?.id
+                                                if (editId == null) pageAnns else pageAnns.filter { it.id != editId }
+                                            },
                                             pageWordBoxes = readerState.pageWordBoxesByPage[pageIdx].orEmpty(),
                                             downloadedFontIds = downloadedFontIds,
                                             translatedBlocks = overlayBlocks,
@@ -1585,8 +1720,20 @@ fun ReaderWorkspaceScreen(
                                             showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                             onSelectionRangeChanged = onSetWordSelectionRange,
                                             onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
-                                            pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
-                                            onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                            pendingCommentPin = pendingNotePlacement?.takeIf {
+                                                it.first == pageIdx &&
+                                                    (it.second.first == AnnotationType.STICKY_NOTE || it.second.first == AnnotationType.SHAPE_CALLOUT)
+                                            }?.let { it.second.second to it.second.third },
+                                            pendingCommentText = textBoxInput,
+                                            pendingCommentIsCallout = pendingNotePlacement?.second?.first == AnnotationType.SHAPE_CALLOUT,
+                                            pendingCommentStyle = CommentBubbleStyle.fromJson(editingCommentAnnotation?.extraPathOrLabel),
+                                            onPageTap = { x, y ->
+                                                if (selectedAnnotationId != null) {
+                                                    selectedAnnotationId = null
+                                                } else {
+                                                    onPdfPageTap(pageIdx, x, y)
+                                                }
+                                            },
                                             onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
@@ -1605,6 +1752,7 @@ fun ReaderWorkspaceScreen(
                                                 if (type == AnnotationType.TEXT_BOX) {
                                                     openFoxitEditAt(pageIdx, x, y, AnnotationType.TEXT_BOX)
                                                 } else {
+                                                    editingCommentAnnotation = null
                                                     textBoxInput = ""
                                                     pendingNotePlacement = pageIdx to Triple(type, x, y)
                                                 }
@@ -1639,8 +1787,18 @@ fun ReaderWorkspaceScreen(
                                             onEnsurePageWordBoxes(pageIdx)
                                         }
                                     }
-                                    val bmp = readerState.pageBitmaps[pageIdx]
+                                    val baseBmp = readerState.pageBitmaps[pageIdx]
                                         ?: if (pageIdx == activeDoc.currentPage) readerState.currentPageBitmap else null
+                                    val bmp = if (
+                                        zoomScale > 1.15f &&
+                                        readerState.zoomedPageIndex == pageIdx &&
+                                        readerState.zoomedPageBitmap != null &&
+                                        !readerState.zoomedPageBitmap.isRecycled
+                                    ) {
+                                        readerState.zoomedPageBitmap
+                                    } else {
+                                        baseBmp
+                                    }
                                     val pageAnns = remember(annotations, pageIdx) {
                                         annotations.filter { it.pageIndex == pageIdx }
                                     }
@@ -1668,6 +1826,8 @@ fun ReaderWorkspaceScreen(
                                             bitmap = bmp,
                                             zoomScale = 1f,
                                             onZoomChange = {},
+                                            trackPageBounds = tileOverlayAllowed,
+                                            onPageBoundsChanged = { idx, rect -> pageBoundsInRoot[idx] = rect },
                                             colorFilter = pdfColorFilter,
                                             colorFilterMode = activeColorFilterMode,
                                             nightWarmth = settings.nightWarmth,
@@ -1681,7 +1841,10 @@ fun ReaderWorkspaceScreen(
                                             isEditModeOpen = isAnyToolModeOpen,
                                             selectedAnnotationId = selectedAnnotationId,
                                             onSelectAnnotationId = { selectedAnnotationId = it },
-                                            annotations = pageAnns,
+                                            annotations = remember(pageAnns, editingCommentAnnotation?.id) {
+                                                val editId = editingCommentAnnotation?.id
+                                                if (editId == null) pageAnns else pageAnns.filter { it.id != editId }
+                                            },
                                             pageWordBoxes = readerState.pageWordBoxesByPage[pageIdx].orEmpty(),
                                             downloadedFontIds = downloadedFontIds,
                                             translatedBlocks = overlayBlocks,
@@ -1698,8 +1861,20 @@ fun ReaderWorkspaceScreen(
                                             showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                             onSelectionRangeChanged = onSetWordSelectionRange,
                                             onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
-                                            pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
-                                            onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                            pendingCommentPin = pendingNotePlacement?.takeIf {
+                                                it.first == pageIdx &&
+                                                    (it.second.first == AnnotationType.STICKY_NOTE || it.second.first == AnnotationType.SHAPE_CALLOUT)
+                                            }?.let { it.second.second to it.second.third },
+                                            pendingCommentText = textBoxInput,
+                                            pendingCommentIsCallout = pendingNotePlacement?.second?.first == AnnotationType.SHAPE_CALLOUT,
+                                            pendingCommentStyle = CommentBubbleStyle.fromJson(editingCommentAnnotation?.extraPathOrLabel),
+                                            onPageTap = { x, y ->
+                                                if (selectedAnnotationId != null) {
+                                                    selectedAnnotationId = null
+                                                } else {
+                                                    onPdfPageTap(pageIdx, x, y)
+                                                }
+                                            },
                                             onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                             onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                             onTapNextPage = { jumpToPage(pageIdx + 1) },
@@ -1718,6 +1893,7 @@ fun ReaderWorkspaceScreen(
                                                 if (type == AnnotationType.TEXT_BOX) {
                                                     openFoxitEditAt(pageIdx, x, y, AnnotationType.TEXT_BOX)
                                                 } else {
+                                                    editingCommentAnnotation = null
                                                     textBoxInput = ""
                                                     pendingNotePlacement = pageIdx to Triple(type, x, y)
                                                 }
@@ -1793,7 +1969,13 @@ fun ReaderWorkspaceScreen(
                                                     showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == leftIdx,
                                                     onSelectionRangeChanged = onSetWordSelectionRange,
                                                     onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
-                                                    pendingCommentPin = pendingNotePlacement?.takeIf { it.first == leftIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
+                                                    pendingCommentPin = pendingNotePlacement?.takeIf {
+                                                        it.first == leftIdx &&
+                                                            (it.second.first == AnnotationType.STICKY_NOTE || it.second.first == AnnotationType.SHAPE_CALLOUT)
+                                                    }?.let { it.second.second to it.second.third },
+                                                    pendingCommentText = textBoxInput,
+                                                    pendingCommentIsCallout = pendingNotePlacement?.second?.first == AnnotationType.SHAPE_CALLOUT,
+                                                    pendingCommentStyle = CommentBubbleStyle.fromJson(editingCommentAnnotation?.extraPathOrLabel),
                                                     onPageTap = { x, y -> onPdfPageTap(leftIdx, x, y) },
                                                     onPageLongPress = { x, y -> handlePageLongPress(leftIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
@@ -1850,7 +2032,13 @@ fun ReaderWorkspaceScreen(
                                                     showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == rightIdx,
                                                     onSelectionRangeChanged = onSetWordSelectionRange,
                                                     onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
-                                                    pendingCommentPin = pendingNotePlacement?.takeIf { it.first == rightIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
+                                                    pendingCommentPin = pendingNotePlacement?.takeIf {
+                                                        it.first == rightIdx &&
+                                                            (it.second.first == AnnotationType.STICKY_NOTE || it.second.first == AnnotationType.SHAPE_CALLOUT)
+                                                    }?.let { it.second.second to it.second.third },
+                                                    pendingCommentText = textBoxInput,
+                                                    pendingCommentIsCallout = pendingNotePlacement?.second?.first == AnnotationType.SHAPE_CALLOUT,
+                                                    pendingCommentStyle = CommentBubbleStyle.fromJson(editingCommentAnnotation?.extraPathOrLabel),
                                                     onPageTap = { x, y -> onPdfPageTap(rightIdx, x, y) },
                                                     onPageLongPress = { x, y -> handlePageLongPress(rightIdx, x, y) },
                                                     onTapPrevPage = { jumpToPage(activeDoc.currentPage - 2) },
@@ -1911,6 +2099,8 @@ fun ReaderWorkspaceScreen(
                                         bitmap = bmp,
                                         zoomScale = 1f,
                                         onZoomChange = {},
+                                        trackPageBounds = tileOverlayAllowed,
+                                        onPageBoundsChanged = { idx, rect -> pageBoundsInRoot[idx] = rect },
                                         colorFilter = pdfColorFilter,
                                         colorFilterMode = activeColorFilterMode,
                                         nightWarmth = settings.nightWarmth,
@@ -1924,7 +2114,10 @@ fun ReaderWorkspaceScreen(
                                         isEditModeOpen = isAnyToolModeOpen,
                                         selectedAnnotationId = selectedAnnotationId,
                                         onSelectAnnotationId = { selectedAnnotationId = it },
-                                        annotations = currentPageAnnotations,
+                                        annotations = remember(currentPageAnnotations, editingCommentAnnotation?.id) {
+                                            val editId = editingCommentAnnotation?.id
+                                            if (editId == null) currentPageAnnotations else currentPageAnnotations.filter { it.id != editId }
+                                        },
                                         pageWordBoxes = readerState.pageWordBoxesByPage[pageIdx].orEmpty(),
                                         downloadedFontIds = downloadedFontIds,
                                         translatedBlocks = overlayBlocks,
@@ -1941,8 +2134,20 @@ fun ReaderWorkspaceScreen(
                                         showWordSelectionHandles = readerState.showWordActionMenu && readerState.selectedWordPageIndex == pageIdx,
                                         onSelectionRangeChanged = onSetWordSelectionRange,
                                         onSelectionDragStateChanged = { isDraggingSelectionHandle = it },
-                                        pendingCommentPin = pendingNotePlacement?.takeIf { it.first == pageIdx && it.second.first == AnnotationType.STICKY_NOTE }?.let { it.second.second to it.second.third },
-                                        onPageTap = { x, y -> onPdfPageTap(pageIdx, x, y) },
+                                        pendingCommentPin = pendingNotePlacement?.takeIf {
+                                            it.first == pageIdx &&
+                                                (it.second.first == AnnotationType.STICKY_NOTE || it.second.first == AnnotationType.SHAPE_CALLOUT)
+                                        }?.let { it.second.second to it.second.third },
+                                        pendingCommentText = textBoxInput,
+                                        pendingCommentIsCallout = pendingNotePlacement?.second?.first == AnnotationType.SHAPE_CALLOUT,
+                                        pendingCommentStyle = CommentBubbleStyle.fromJson(editingCommentAnnotation?.extraPathOrLabel),
+                                        onPageTap = { x, y ->
+                                            if (selectedAnnotationId != null) {
+                                                selectedAnnotationId = null
+                                            } else {
+                                                onPdfPageTap(pageIdx, x, y)
+                                            }
+                                        },
                                         onPageLongPress = { x, y -> handlePageLongPress(pageIdx, x, y) },
                                         onTapPrevPage = { jumpToPage(pageIdx - 1) },
                                         onTapNextPage = { jumpToPage(pageIdx + 1) },
@@ -1961,6 +2166,7 @@ fun ReaderWorkspaceScreen(
                                             if (type == AnnotationType.TEXT_BOX) {
                                                 openFoxitEditAt(pageIdx, x, y, AnnotationType.TEXT_BOX)
                                             } else {
+                                                editingCommentAnnotation = null
                                                 textBoxInput = ""
                                                 pendingNotePlacement = pageIdx to Triple(type, x, y)
                                             }
@@ -1975,6 +2181,167 @@ fun ReaderWorkspaceScreen(
                             }
                         }
                             } // end graphicsLayer Box
+
+                            // Crisp 1:1 native-pixel vector tile overlay rendered OUTSIDE graphicsLayer scaling
+                            // so zoomed PDF text stays razor-sharp with zero distortion up to 10x zoom.
+                            val activeTile = readerState.zoomedPageTile
+                            val tileMatchesViewport = activeTile != null &&
+                                tileOverlayAllowed &&
+                                !activeTile.bitmap.isRecycled &&
+                                activeTile.docId == activeDoc.id &&
+                                kotlin.math.abs(activeTile.zoomScale - zoomScale) < 0.005f &&
+                                kotlin.math.abs(activeTile.panX - panOffsetXState.floatValue) < 1.0f &&
+                                kotlin.math.abs(activeTile.panY - panOffsetYState.floatValue) < 1.0f &&
+                                activeTile.scrollIndex == currentTileScrollIndex &&
+                                activeTile.scrollOffset == currentTileScrollOffset
+                            if (tileMatchesViewport && activeTile != null) {
+                                val tilePageAnns = remember(annotations, activeTile.pageIndex) {
+                                    annotations.filter { it.pageIndex == activeTile.pageIndex }
+                                }
+                                val tileReadingWord = if (
+                                    audioState.readingDocId == activeDoc.id &&
+                                    audioState.readingPageIndex == activeTile.pageIndex &&
+                                    audioState.sentences.isNotEmpty()
+                                ) audioState.activeWordHighlightBox else null
+                                val tileTappedWordBoxes = if (
+                                    !readerState.showWordActionMenu &&
+                                    readerState.selectedWordPageIndex == activeTile.pageIndex
+                                ) {
+                                    if (readerState.selectedWordLineBoxes.isNotEmpty()) {
+                                        readerState.selectedWordLineBoxes
+                                    } else {
+                                        listOfNotNull(readerState.selectedWordBox)
+                                    }
+                                } else {
+                                    emptyList()
+                                }
+                                val tileSearchVisible = remember(readerState.searchMatches, activeTile.pageIndex) {
+                                    readerState.searchMatches.any { it.pageIndex == activeTile.pageIndex && it.box != null }
+                                }
+                                val tileHasObstructingAnn = remember(
+                                    tilePageAnns,
+                                    activeTile.normLeft,
+                                    activeTile.normTop,
+                                    activeTile.normRight,
+                                    activeTile.normBottom
+                                ) {
+                                    tilePageAnns.any { ann ->
+                                        val isRectHighlight = ann.type == AnnotationType.HIGHLIGHT.name && ann.extraPathOrLabel.isBlank()
+                                        if (isRectHighlight) {
+                                            false
+                                        } else {
+                                            val al = ann.xNorm
+                                            val at = ann.yNorm
+                                            val ar = ann.xNorm + ann.widthNorm.coerceAtLeast(0.03f)
+                                            val ab = ann.yNorm + ann.heightNorm.coerceAtLeast(0.03f)
+                                            ar > activeTile.normLeft && al < activeTile.normRight &&
+                                                ab > activeTile.normTop && at < activeTile.normBottom
+                                        }
+                                    }
+                                }
+                                if (!tileSearchVisible && !tileHasObstructingAnn) {
+                                    val tileRectHighlights = remember(tilePageAnns) {
+                                        tilePageAnns.filter { it.type == AnnotationType.HIGHLIGHT.name && it.extraPathOrLabel.isBlank() }
+                                    }
+                                    val isDarkPaperTile = activeColorFilterMode == PdfColorFilterMode.AMOLED_NIGHT
+                                    val needsTileOffscreen = !isDarkPaperTile && (
+                                        tileRectHighlights.isNotEmpty() ||
+                                            tileReadingWord != null ||
+                                            tileTappedWordBoxes.isNotEmpty()
+                                        )
+                                    Canvas(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .then(
+                                                if (needsTileOffscreen) {
+                                                    Modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                    ) {
+                                        if (activeTile.bitmap.isRecycled) return@Canvas
+                                        val dstL = kotlin.math.round(activeTile.screenLeftPx).toInt()
+                                        val dstT = kotlin.math.round(activeTile.screenTopPx).toInt()
+                                        val dstW = kotlin.math.round(activeTile.screenWidthPx).toInt().coerceAtLeast(1)
+                                        val dstH = kotlin.math.round(activeTile.screenHeightPx).toInt().coerceAtLeast(1)
+                                        drawImage(
+                                            image = activeTile.bitmap.asImageBitmap(),
+                                            srcOffset = IntOffset.Zero,
+                                            srcSize = IntSize(activeTile.bitmap.width, activeTile.bitmap.height),
+                                            dstOffset = IntOffset(dstL, dstT),
+                                            dstSize = IntSize(dstW, dstH),
+                                            colorFilter = pdfColorFilter,
+                                            filterQuality = FilterQuality.High
+                                        )
+                                        if (tileRectHighlights.isNotEmpty() || tileReadingWord != null || tileTappedWordBoxes.isNotEmpty()) {
+                                            val normW = (activeTile.normRight - activeTile.normLeft).coerceAtLeast(0.0001f)
+                                            val normH = (activeTile.normBottom - activeTile.normTop).coerceAtLeast(0.0001f)
+                                            val blendMode = if (isDarkPaperTile) BlendMode.SrcOver else BlendMode.Multiply
+                                            val fillAlpha = if (isDarkPaperTile) 0.72f else 1f
+                                            val screenshotYellow = Color(0xFFFFD600).copy(alpha = fillAlpha)
+                                            clipRect(
+                                                left = activeTile.screenLeftPx,
+                                                top = activeTile.screenTopPx,
+                                                right = activeTile.screenLeftPx + activeTile.screenWidthPx,
+                                                bottom = activeTile.screenTopPx + activeTile.screenHeightPx
+                                            ) {
+                                                tileRectHighlights.forEach { ann ->
+                                                    val l = activeTile.screenLeftPx + ((ann.xNorm - activeTile.normLeft) / normW) * activeTile.screenWidthPx
+                                                    val t = activeTile.screenTopPx + ((ann.yNorm - activeTile.normTop) / normH) * activeTile.screenHeightPx
+                                                    val w = (ann.widthNorm / normW) * activeTile.screenWidthPx
+                                                    val h = (ann.heightNorm / normH) * activeTile.screenHeightPx
+                                                    if (l + w > activeTile.screenLeftPx && l < activeTile.screenLeftPx + activeTile.screenWidthPx &&
+                                                        t + h > activeTile.screenTopPx && t < activeTile.screenTopPx + activeTile.screenHeightPx
+                                                    ) {
+                                                        val annColor = Color(ann.colorArgb or 0xFF000000L)
+                                                        val isYellowShade = annColor.red >= 0.85f && annColor.green >= 0.65f && annColor.blue <= 0.45f
+                                                        val hlColor = if (isYellowShade) {
+                                                            screenshotYellow
+                                                        } else {
+                                                            annColor.copy(alpha = if (isDarkPaperTile) 0.50f else 0.55f)
+                                                        }
+                                                        drawRect(
+                                                            color = hlColor,
+                                                            topLeft = Offset(l, t),
+                                                            size = Size(w.coerceAtLeast(4f), h.coerceAtLeast(4f)),
+                                                            blendMode = blendMode
+                                                        )
+                                                    }
+                                                }
+                                                tileReadingWord?.let { wb ->
+                                                    val padX = 2.dp.toPx() * activeTile.zoomScale
+                                                    val padY = 1.dp.toPx() * activeTile.zoomScale
+                                                    val l = activeTile.screenLeftPx + ((wb.leftNorm - activeTile.normLeft) / normW) * activeTile.screenWidthPx - padX
+                                                    val t = activeTile.screenTopPx + ((wb.topNorm - activeTile.normTop) / normH) * activeTile.screenHeightPx - padY
+                                                    val w = ((wb.rightNorm - wb.leftNorm) / normW) * activeTile.screenWidthPx + padX * 2f
+                                                    val h = ((wb.bottomNorm - wb.topNorm) / normH) * activeTile.screenHeightPx + padY * 2f
+                                                    drawRect(
+                                                        color = screenshotYellow,
+                                                        topLeft = Offset(l, t),
+                                                        size = Size(w.coerceAtLeast(10f), h.coerceAtLeast(8f)),
+                                                        blendMode = blendMode
+                                                    )
+                                                }
+                                                tileTappedWordBoxes.forEach { wb ->
+                                                    val padX = 2.dp.toPx() * activeTile.zoomScale
+                                                    val padY = 1.dp.toPx() * activeTile.zoomScale
+                                                    val l = activeTile.screenLeftPx + ((wb.leftNorm - activeTile.normLeft) / normW) * activeTile.screenWidthPx - padX
+                                                    val t = activeTile.screenTopPx + ((wb.topNorm - activeTile.normTop) / normH) * activeTile.screenHeightPx - padY
+                                                    val w = ((wb.rightNorm - wb.leftNorm) / normW) * activeTile.screenWidthPx + padX * 2f
+                                                    val h = ((wb.bottomNorm - wb.topNorm) / normH) * activeTile.screenHeightPx + padY * 2f
+                                                    drawRect(
+                                                        color = screenshotYellow,
+                                                        topLeft = Offset(l, t),
+                                                        size = Size(w.coerceAtLeast(10f), h.coerceAtLeast(8f)),
+                                                        blendMode = blendMode
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
 
                             // Compact Zoom Reset Pill — hidden when user turns off Zoom Badge, and ALWAYS hidden in Full Screen
                             if (zoomScale > 1.05f && settings.showZoomIndicator && !readerState.isFullScreenReader) {
@@ -2357,13 +2724,20 @@ fun ReaderWorkspaceScreen(
                     },
                     onDefine = onDefineSelectedWord,
                     onDismiss = onDismissWordActionMenu,
+                    isFullScreenCompact = false,
                     modifier = Modifier
                         .align(menuAlign)
                         .then(
-                            if (menuAlign == Alignment.BottomCenter) {
-                                Modifier.navigationBarsPadding().padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
+                            if (readerState.isFullScreenReader) {
+                                if (menuAlign == Alignment.BottomCenter) {
+                                    Modifier.padding(bottom = 26.dp, start = 16.dp, end = 16.dp)
+                                } else {
+                                    Modifier.padding(top = 26.dp, start = 16.dp, end = 16.dp)
+                                }
+                            } else if (menuAlign == Alignment.BottomCenter) {
+                                Modifier.navigationBarsPadding().padding(bottom = 22.dp, start = 16.dp, end = 16.dp)
                             } else {
-                                Modifier.statusBarsPadding().padding(top = 12.dp, start = 16.dp, end = 16.dp)
+                                Modifier.statusBarsPadding().padding(top = 18.dp, start = 16.dp, end = 16.dp)
                             }
                         )
                 )
@@ -2383,15 +2757,28 @@ fun ReaderWorkspaceScreen(
                             if (existingAnn != null) {
                                 onUpdateAnnotation(existingAnn.copy(textContent = trimmed))
                             } else {
-                                onAddAnnotation(type, x, y, 0.08f, 0.05f, "", trimmed, "", pageIdx, null)
+                                onAddAnnotation(
+                                    type,
+                                    x,
+                                    y,
+                                    0.08f,
+                                    0.05f,
+                                    "",
+                                    trimmed,
+                                    CommentBubbleStyle().toJson(),
+                                    pageIdx,
+                                    null
+                                )
                             }
                         }
+                        selectedAnnotationId = null
                         pendingNotePlacement = null
                         editingCommentAnnotation = null
                         textBoxInput = ""
                     },
                     onDelete = existingAnn?.let { annToDelete ->
                         {
+                            selectedAnnotationId = null
                             onDeleteAnnotation(annToDelete.id)
                             pendingNotePlacement = null
                             editingCommentAnnotation = null
@@ -3003,147 +3390,47 @@ fun ReaderWorkspaceScreen(
         )
     }
 
-    // Long-press Study Dialog in Clean Full Screen Mode (matches FolioDialogShape solid dialog box)
+    // Compact floating dark quick-controls card (never takes full screen, no unnecessary Zoom row)
     fullScreenMenuAnchor?.let { anchor ->
-        FolioAlertDialog(
-            onDismissRequest = { fullScreenMenuAnchor = null },
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Study Controls")
-                    Text(
-                        text = "Page ${activeDoc.currentPage + 1} of ${activeDoc.pageCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.verticalScroll(rememberScrollState())
-                ) {
-                    // Text Size (Liquid Mode) or Zoom (PDF Mode) tucked cleanly inside dialog
-                    Surface(
-                        shape = FolioDialogInputShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (readerState.isReflowMode) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    "Text Size",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            onSetReflowFontSize((settings.reflowFontSizeSp - 2).coerceAtLeast(13))
-                                        },
-                                        shape = FolioDialogInputShape,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text("A−", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                    }
-                                    TextButton(
-                                        onClick = { onSetReflowUseSerif(!settings.reflowUseSerif) },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text(
-                                            "${settings.reflowFontSizeSp}sp • ${if (settings.reflowUseSerif) "Serif" else "Sans"}",
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            onSetReflowFontSize((settings.reflowFontSizeSp + 2).coerceAtMost(30))
-                                        },
-                                        shape = FolioDialogInputShape,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text("A+", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                    }
-                                }
-                            }
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    "Zoom",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val next = (zoomScaleState.floatValue - 0.25f).coerceAtLeast(1f)
-                                            zoomScaleState.floatValue = next
-                                            if (next <= 1.01f) {
-                                                panOffsetXState.floatValue = 0f
-                                                panOffsetYState.floatValue = 0f
-                                            }
-                                        },
-                                        shape = FolioDialogInputShape,
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text("−", fontWeight = FontWeight.Bold)
-                                    }
-                                    TextButton(
-                                        onClick = resetPdfZoom,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text(
-                                            "${(zoomScale * 100f).roundToInt()}%",
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 13.sp
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            zoomScaleState.floatValue = (zoomScaleState.floatValue + 0.25f)
-                                                .coerceAtMost(settings.maxZoom.coerceIn(2.5f, 6.0f))
-                                        },
-                                        shape = FolioDialogInputShape,
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text("+", fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                        }
-                    }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    onClick = { fullScreenMenuAnchor = null }
+                )
+        ) {
+            val menuBg = Color(0xFF141416)
+            val menuBorder = Color(0xFF2E2E34)
+            val menuDivider = Color(0xFF29292F)
+            val menuInk = Color(0xFFF4F4F5)
+            val mutedInk = Color(0xFFA1A1AA)
 
-                    // Paper display filter row
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = menuBg,
+                contentColor = menuInk,
+                tonalElevation = 0.dp,
+                shadowElevation = 22.dp,
+                border = BorderStroke(1.dp, menuBorder),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .width(232.dp)
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .testTag("compact_floating_controls_menu")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Compact paper filter pills row (Original | Sepia | Night)
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         listOf(
                             "Original" to PdfColorFilterMode.NONE,
@@ -3153,191 +3440,177 @@ fun ReaderWorkspaceScreen(
                             val selected = activeColorFilterMode == mode
                             Surface(
                                 onClick = { onSetPdfColorFilter(mode) },
-                                shape = FolioDialogInputShape,
-                                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-                                else MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (selected) Color(0xFF2563EB).copy(alpha = 0.24f) else Color(0xFF1F1F24),
                                 border = BorderStroke(
                                     1.dp,
-                                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    if (selected) Color(0xFF3B82F6) else menuBorder
                                 ),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(vertical = 8.dp)
+                                    modifier = Modifier.padding(vertical = 7.dp)
                                 ) {
                                     Text(
                                         lbl,
-                                        fontSize = 12.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        color = if (selected) Color(0xFF93C5FD) else menuInk,
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Clean Study Action Grid
+                    HorizontalDivider(color = menuDivider, thickness = 0.8.dp)
+
                     @Composable
-                    fun StudyActionRow(
+                    fun CompactFloatingRow(
                         icon: ImageVector,
                         label: String,
                         badge: String? = null,
-                        tint: Color = MaterialTheme.colorScheme.onSurface,
+                        tint: Color = menuInk,
+                        badgeColor: Color = mutedInk,
                         onClick: () -> Unit
                     ) {
-                        Surface(
-                            onClick = onClick,
-                            shape = FolioDialogInputShape,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onClick)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                            ) {
-                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(10.dp))
+                            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = menuInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (badge != null) {
                                 Text(
-                                    label,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f)
+                                    badge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = badgeColor
                                 )
-                                if (badge != null) {
-                                    Text(
-                                        badge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = tint
-                                    )
-                                }
                             }
                         }
                     }
 
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.FormatListNumbered,
-                        label = "Go To Page",
+                        label = "Go to page",
                         badge = "${activeDoc.currentPage + 1}/${activeDoc.pageCount}",
-                        tint = MaterialTheme.colorScheme.primary
+                        badgeColor = Color(0xFF60A5FA)
                     ) {
                         fullScreenMenuAnchor = null
                         showGoToPageDialog = true
                     }
-
-                    StudyActionRow(
-                        icon = Icons.Default.Bookmarks,
-                        label = "Bookmarks",
-                        badge = "${bookmarks.size}",
-                        tint = MaterialTheme.colorScheme.primary
-                    ) {
-                        fullScreenMenuAnchor = null
-                        showTocBookmarksSheet = true
+                    if (settings.showBookmarksButton) {
+                        CompactFloatingRow(
+                            icon = Icons.Default.Bookmarks,
+                            label = "Bookmarks",
+                            badge = "${bookmarks.size}"
+                        ) {
+                            fullScreenMenuAnchor = null
+                            showTocBookmarksSheet = true
+                        }
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.SwapVert,
-                        label = "Auto Scroll",
+                        label = "Auto scroll",
                         badge = if (readerState.isAutoScrolling) "ON" else "OFF",
-                        tint = if (readerState.isAutoScrolling) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                        badgeColor = if (readerState.isAutoScrolling) Color(0xFF4ADE80) else mutedInk
                     ) {
                         fullScreenMenuAnchor = null
                         onToggleAutoScroll()
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.AutoStories,
-                        label = "Reflow / Liquid Mode",
+                        label = "Reflow mode",
                         badge = if (readerState.isReflowMode) "ON" else "OFF",
-                        tint = if (readerState.isReflowMode) Color(0xFF14B8A6) else MaterialTheme.colorScheme.onSurfaceVariant
+                        badgeColor = if (readerState.isReflowMode) Color(0xFF2DD4BF) else mutedInk
                     ) {
                         fullScreenMenuAnchor = null
                         onToggleReflow()
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.Translate,
                         label = "Translate",
                         badge = if (readerState.isWholeViewTranslated) "ON" else "OFF",
-                        tint = if (readerState.isWholeViewTranslated) Color(0xFF0EA5E9) else MaterialTheme.colorScheme.onSurfaceVariant
+                        badgeColor = if (readerState.isWholeViewTranslated) Color(0xFF38BDF8) else mutedInk
                     ) {
                         fullScreenMenuAnchor = null
                         onToggleWholeViewTranslation()
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.Abc,
-                        label = "Tap To Vocabulary",
+                        label = "Vocabulary",
                         badge = if (tapVocabEffective) "ON" else "OFF",
-                        tint = if (tapVocabEffective) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                        badgeColor = if (tapVocabEffective) Color(0xFF4ADE80) else mutedInk
                     ) {
                         fullScreenMenuAnchor = null
                         onToggleTapVocab()
                     }
 
+                    HorizontalDivider(color = menuDivider, thickness = 0.8.dp)
+
                     val isAudioPlayingNow = audioState.sentences.isNotEmpty()
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.Headphones,
-                        label = "Read Aloud",
-                        badge = if (isAudioPlayingNow) "Active" else null,
-                        tint = Color(0xFF38BDF8)
+                        label = "Read aloud",
+                        badge = if (isAudioPlayingNow) "ON" else null,
+                        tint = Color(0xFF60A5FA),
+                        badgeColor = Color(0xFF60A5FA)
                     ) {
                         fullScreenMenuAnchor = null
                         if (isAudioPlayingNow) onOpenAudiobookSheet() else onStartReadAloud()
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.Search,
-                        label = "Search In PDF",
-                        tint = Color(0xFF8B5CF6)
+                        label = "Search"
                     ) {
                         fullScreenMenuAnchor = null
                         showInPdfSearch = true
                     }
-
                     if (!readerState.isReflowMode) {
-                        StudyActionRow(
+                        CompactFloatingRow(
                             icon = Icons.Default.TextFields,
-                            label = "Select Word Here",
-                            tint = MaterialTheme.colorScheme.onSurface
+                            label = "Select word here"
                         ) {
                             fullScreenMenuAnchor = null
                             onPdfWordLongPress(anchor.first, anchor.second, anchor.third)
                         }
                     }
-
-                    StudyActionRow(
+                    CompactFloatingRow(
                         icon = Icons.Default.Settings,
-                        label = "Reader Settings",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        label = "Settings"
                     ) {
                         fullScreenMenuAnchor = null
-                        onToggleFullScreenReader()
+                        if (readerState.isFullScreenReader) onToggleFullScreenReader()
                         onOpenSettingsTab()
                     }
-                }
-            },
-            confirmButton = {
-                FolioDialogConfirmButton(
-                    text = "Exit Full Screen",
-                    onClick = {
-                        fullScreenMenuAnchor = null
-                        onToggleFullScreenReader()
+
+                    if (readerState.isFullScreenReader) {
+                        HorizontalDivider(color = menuDivider, thickness = 0.8.dp)
+                        CompactFloatingRow(
+                            icon = Icons.Default.FullscreenExit,
+                            label = "Exit full screen",
+                            tint = Color(0xFFFB7185)
+                        ) {
+                            fullScreenMenuAnchor = null
+                            onToggleFullScreenReader()
+                        }
                     }
-                )
-            },
-            dismissButton = {
-                FolioDialogCancelButton(
-                    text = "Close",
-                    onClick = { fullScreenMenuAnchor = null }
-                )
+                }
             }
-        )
+        }
     }
 
     if (showSmartRedactDialog) {
@@ -3774,6 +4047,8 @@ private fun PdfPageCanvasItem(
     bitmap: Bitmap?,
     zoomScale: Float,
     onZoomChange: (Float) -> Unit,
+    trackPageBounds: Boolean = false,
+    onPageBoundsChanged: (Int, Rect) -> Unit = { _, _ -> },
     colorFilter: ColorFilter?,
     colorFilterMode: PdfColorFilterMode,
     nightWarmth: Float,
@@ -3805,6 +4080,9 @@ private fun PdfPageCanvasItem(
     onSelectionRangeChanged: (Int, Int) -> Unit = { _, _ -> },
     onSelectionDragStateChanged: (Boolean) -> Unit = {},
     pendingCommentPin: Pair<Float, Float>? = null,
+    pendingCommentText: String = "",
+    pendingCommentIsCallout: Boolean = false,
+    pendingCommentStyle: CommentBubbleStyle = CommentBubbleStyle(),
     onPageTap: (Float, Float) -> Unit,
     onPageLongPress: (Float, Float) -> Unit = { _, _ -> },
     onTapPrevPage: () -> Unit,
@@ -3823,7 +4101,7 @@ private fun PdfPageCanvasItem(
     onRequestInsertImageAt: (Float, Float) -> Unit,
     onEditExistingAnnotation: (AnnotationEntity) -> Unit
 ) {
-    if (bitmap == null) {
+    if (bitmap == null || bitmap.isRecycled) {
         Surface(
             shape = RectangleShape,
             color = if (colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT) Color(0xFF0A0A0A) else MaterialTheme.colorScheme.surface,
@@ -3840,14 +4118,43 @@ private fun PdfPageCanvasItem(
     }
 
     val aspect = (bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)).coerceIn(0.45f, 1.8f)
+    val needsOffscreenBlend = remember(
+        colorFilterMode,
+        activeReadingWordBox,
+        selectedWordBox,
+        selectedWordLineBoxes,
+        showWordSelectionHandles,
+        annotations,
+        activeTool
+    ) {
+        colorFilterMode != PdfColorFilterMode.AMOLED_NIGHT && (
+            activeReadingWordBox != null ||
+                (!showWordSelectionHandles && (selectedWordBox != null || selectedWordLineBoxes.isNotEmpty())) ||
+                activeTool == EditorToolMode.HIGHLIGHT ||
+                annotations.any { it.type == AnnotationType.HIGHLIGHT.name }
+            )
+    }
     BoxWithConstraints(
         modifier = Modifier
             .widthIn(max = 860.dp)
             .fillMaxWidth()
             .aspectRatio(aspect)
             .clip(RectangleShape)
-            .graphicsLayer(
-                compositingStrategy = CompositingStrategy.Offscreen
+            .then(
+                if (trackPageBounds) {
+                    Modifier.onGloballyPositioned { coords ->
+                        onPageBoundsChanged(pageIndex, coords.boundsInRoot())
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .then(
+                if (needsOffscreenBlend) {
+                    Modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                } else {
+                    Modifier
+                }
             )
     ) {
         val pageWidthDp = maxWidth
@@ -3859,6 +4166,7 @@ private fun PdfPageCanvasItem(
             contentDescription = "PDF page ${pageIndex + 1}",
             contentScale = ContentScale.FillBounds,
             colorFilter = colorFilter,
+            filterQuality = FilterQuality.High,
             modifier = Modifier
                 .fillMaxSize()
                 .then(
@@ -4012,44 +4320,29 @@ private fun PdfPageCanvasItem(
             }
         }
 
-        // Read Aloud Highlight: soft sentence band + vivid active spoken-word box moving in real time
-        if (readingHighlightBoxes.isNotEmpty() || activeReadingWordBox != null) {
+        // Read Aloud Highlight: crisp sharp-cornered flat yellow rectangle with no border (matches screenshot)
+        if (activeReadingWordBox != null) {
+            val isDarkPaper = colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT
+            val blendMode = if (isDarkPaper) BlendMode.SrcOver else BlendMode.Multiply
+            val fillAlpha = if (isDarkPaper) 0.72f else 1f
             Canvas(modifier = Modifier.fillMaxSize()) {
-                readingHighlightBoxes.forEach { rb ->
-                    val padX = 4f
-                    val padY = 2f
-                    val l = (rb.leftNorm * size.width - padX).coerceAtLeast(0f)
-                    val t = (rb.topNorm * size.height - padY).coerceAtLeast(0f)
-                    val rw = ((rb.rightNorm - rb.leftNorm) * size.width + padX * 2f).coerceAtLeast(16f)
-                    val rh = ((rb.bottomNorm - rb.topNorm) * size.height + padY * 2f).coerceAtLeast(12f)
-                    drawRoundRect(
-                        color = Color(0x3DFDE047),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(4f, 4f)
-                    )
-                }
-                activeReadingWordBox?.let { wb ->
-                    val padX = 5f
-                    val padY = 3f
-                    val l = (wb.leftNorm * size.width - padX).coerceAtLeast(0f)
-                    val t = (wb.topNorm * size.height - padY).coerceAtLeast(0f)
-                    val rw = ((wb.rightNorm - wb.leftNorm) * size.width + padX * 2f).coerceAtLeast(16f)
-                    val rh = ((wb.bottomNorm - wb.topNorm) * size.height + padY * 2f).coerceAtLeast(14f)
-                    drawRoundRect(
-                        color = Color(0x8838BDF8),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(5f, 5f)
-                    )
-                    drawRoundRect(
-                        color = Color(0xFF0284C7),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(5f, 5f),
-                        style = Stroke(width = 2.5f)
-                    )
-                }
+                val wb = activeReadingWordBox
+                val padX = 2.dp.toPx()
+                val padY = 1.dp.toPx()
+                val l = (wb.leftNorm * size.width - padX).coerceAtLeast(0f)
+                val t = (wb.topNorm * size.height - padY).coerceAtLeast(0f)
+                val rw = ((wb.rightNorm - wb.leftNorm) * size.width + padX * 2f)
+                    .coerceAtLeast(10f)
+                    .coerceAtMost((size.width - l).coerceAtLeast(0f))
+                val rh = ((wb.bottomNorm - wb.topNorm) * size.height + padY * 2f)
+                    .coerceAtLeast(8f)
+                    .coerceAtMost((size.height - t).coerceAtLeast(0f))
+                drawRect(
+                    color = Color(0xFFFFD600).copy(alpha = fillAlpha),
+                    topLeft = Offset(l, t),
+                    size = Size(rw, rh),
+                    blendMode = blendMode
+                )
             }
         }
 
@@ -4067,6 +4360,8 @@ private fun PdfPageCanvasItem(
 
         if (activeLineBoxes.isNotEmpty()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                if (size.width <= 8f || size.height <= 8f) return@Canvas
+                val maxBoundX = (size.width - 2f).coerceAtLeast(2f)
                 val padX = 3.dp.toPx()
                 val padY = 2.dp.toPx()
                 if (showWordSelectionHandles) {
@@ -4085,11 +4380,11 @@ private fun PdfPageCanvasItem(
                     }
                     // Left (Start) vertical caret + teardrop handle
                     startHandleWord?.let { sw ->
-                        val sx = (sw.leftNorm * size.width - padX * 0.5f).coerceIn(2f, size.width - 2f)
+                        val sx = (sw.leftNorm * size.width - padX * 0.5f).coerceIn(2f, maxBoundX)
                         val sTop = (sw.topNorm * size.height - padY).coerceAtLeast(0f)
                         val sBot = (sw.bottomNorm * size.height + padY).coerceAtMost(size.height)
                         val r = 10.dp.toPx()
-                        val cy = (sBot + r * 0.95f).coerceAtMost(size.height - r * 0.5f)
+                        val cy = (sBot + r * 0.95f).coerceAtMost((size.height - r * 0.5f).coerceAtLeast(0f))
                         drawLine(
                             color = accentBlue,
                             start = Offset(sx, sTop),
@@ -4114,11 +4409,11 @@ private fun PdfPageCanvasItem(
                     }
                     // Right (End) vertical caret + teardrop handle
                     endHandleWord?.let { ew ->
-                        val ex = (ew.rightNorm * size.width + padX * 0.5f).coerceIn(2f, size.width - 2f)
+                        val ex = (ew.rightNorm * size.width + padX * 0.5f).coerceIn(2f, maxBoundX)
                         val eTop = (ew.topNorm * size.height - padY).coerceAtLeast(0f)
                         val eBot = (ew.bottomNorm * size.height + padY).coerceAtMost(size.height)
                         val r = 10.dp.toPx()
-                        val cy = (eBot + r * 0.95f).coerceAtMost(size.height - r * 0.5f)
+                        val cy = (eBot + r * 0.95f).coerceAtMost((size.height - r * 0.5f).coerceAtLeast(0f))
                         drawLine(
                             color = accentBlue,
                             start = Offset(ex, eTop),
@@ -4142,154 +4437,30 @@ private fun PdfPageCanvasItem(
                         )
                     }
                 } else {
-                    val wb = activeLineBoxes.first()
-                    val l = (wb.leftNorm * size.width - padX).coerceAtLeast(0f)
-                    val t = (wb.topNorm * size.height - padY).coerceAtLeast(0f)
-                    val rw = ((wb.rightNorm - wb.leftNorm) * size.width + padX * 2f).coerceAtLeast(12f)
-                    val rh = ((wb.bottomNorm - wb.topNorm) * size.height + padY * 2f).coerceAtLeast(12f)
-                    drawRoundRect(
-                        color = Color(0x55FDE047),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(6f, 6f)
-                    )
-                    drawRoundRect(
-                        color = Color(0xFFB84A39),
-                        topLeft = Offset(l, t),
-                        size = Size(rw, rh),
-                        cornerRadius = CornerRadius(6f, 6f),
-                        style = Stroke(width = 3f)
-                    )
+                    // Tapped word highlight: crisp sharp-cornered flat yellow rectangle with no border (matches Read Aloud & screenshot)
+                    val isDarkPaper = colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT
+                    val blendMode = if (isDarkPaper) BlendMode.SrcOver else BlendMode.Multiply
+                    val fillAlpha = if (isDarkPaper) 0.72f else 1f
+                    val tPadX = 2.dp.toPx()
+                    val tPadY = 1.dp.toPx()
+                    activeLineBoxes.forEach { wb ->
+                        val l = (wb.leftNorm * size.width - tPadX).coerceAtLeast(0f)
+                        val t = (wb.topNorm * size.height - tPadY).coerceAtLeast(0f)
+                        val rw = ((wb.rightNorm - wb.leftNorm) * size.width + tPadX * 2f)
+                            .coerceAtLeast(10f)
+                            .coerceAtMost((size.width - l).coerceAtLeast(0f))
+                        val rh = ((wb.bottomNorm - wb.topNorm) * size.height + tPadY * 2f)
+                            .coerceAtLeast(8f)
+                            .coerceAtMost((size.height - t).coerceAtLeast(0f))
+                        drawRect(
+                            color = Color(0xFFFFD600).copy(alpha = fillAlpha),
+                            topLeft = Offset(l, t),
+                            size = Size(rw, rh),
+                            blendMode = blendMode
+                        )
+                    }
                 }
             }
-        }
-
-        // Live translucent yellow comment pin with dashed blue selection ring while typing a comment
-        pendingCommentPin?.let { (pinXNorm, pinYNorm) ->
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val cx = pinXNorm.coerceIn(0.03f, 0.97f) * size.width
-                val cy = pinYNorm.coerceIn(0.03f, 0.97f) * size.height
-                val outerR = 16.dp.toPx()
-                val pinR = 11.5.dp.toPx()
-                drawCircle(
-                    color = Color(0xFF2563EB),
-                    radius = outerR,
-                    center = Offset(cx, cy),
-                    style = Stroke(
-                        width = 2.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 5f), 0f)
-                    )
-                )
-                drawCircle(
-                    color = Color(0xE8FACC15),
-                    radius = pinR,
-                    center = Offset(cx, cy)
-                )
-                drawCircle(
-                    color = Color(0xCCFFFFFF),
-                    radius = pinR,
-                    center = Offset(cx, cy),
-                    style = Stroke(width = 1.2.dp.toPx())
-                )
-                val lineW = pinR * 0.95f
-                val lineLeft = cx - lineW / 2f
-                drawLine(
-                    color = Color.White,
-                    start = Offset(lineLeft, cy - pinR * 0.22f),
-                    end = Offset(lineLeft + lineW, cy - pinR * 0.22f),
-                    strokeWidth = 1.8.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = Color.White,
-                    start = Offset(lineLeft, cy + pinR * 0.22f),
-                    end = Offset(lineLeft + lineW * 0.72f, cy + pinR * 0.22f),
-                    strokeWidth = 1.8.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-
-        // Interactive Drag Layer for Start & End PDF Text Selection Teardrop Handles
-        if (showWordSelectionHandles &&
-            startHandleWord != null &&
-            endHandleWord != null &&
-            selectedPageWords.isNotEmpty() &&
-            selectedWordStartIndex != null &&
-            selectedWordEndIndex != null
-        ) {
-            val latestWords by rememberUpdatedState(selectedPageWords)
-            val latestStartIdx by rememberUpdatedState(selectedWordStartIndex)
-            val latestEndIdx by rememberUpdatedState(selectedWordEndIndex)
-            val latestStartWord by rememberUpdatedState(startHandleWord)
-            val latestEndWord by rememberUpdatedState(endHandleWord)
-            val latestRangeChanged by rememberUpdatedState(onSelectionRangeChanged)
-            val latestDragStateChanged by rememberUpdatedState(onSelectionDragStateChanged)
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(docId, pageIndex, showWordSelectionHandles) {
-                        val hitRadiusPx = 44.dp.toPx()
-                        val handleDropOffsetPx = 12.dp.toPx()
-                        val fingerLiftPx = 14.dp.toPx()
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            val h = size.height.toFloat().coerceAtLeast(1f)
-                            val sw = latestStartWord
-                            val ew = latestEndWord
-                            val startHandlePos = Offset(
-                                sw.leftNorm * w - 5.dp.toPx(),
-                                (sw.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
-                            )
-                            val endHandlePos = Offset(
-                                ew.rightNorm * w + 5.dp.toPx(),
-                                (ew.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
-                            )
-                            val distStart = (down.position - startHandlePos).getDistance()
-                            val distEnd = (down.position - endHandlePos).getDistance()
-                            val draggingStart = when {
-                                distStart <= hitRadiusPx && distEnd <= hitRadiusPx -> distStart <= distEnd
-                                distStart <= hitRadiusPx -> true
-                                distEnd <= hitRadiusPx -> false
-                                else -> null
-                            }
-                            if (draggingStart == null) {
-                                return@awaitEachGesture
-                            }
-
-                            down.consume()
-                            val anchorIdx = if (draggingStart) latestEndIdx else latestStartIdx
-                            latestDragStateChanged(true)
-                            try {
-                                do {
-                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                                    val activeChange = event.changes.firstOrNull { it.id == down.id }
-                                        ?: event.changes.firstOrNull()
-                                    if (activeChange != null && activeChange.pressed) {
-                                        activeChange.consume()
-                                        val xNorm = (activeChange.position.x / w).coerceIn(0f, 1f)
-                                        val yNorm = ((activeChange.position.y - fingerLiftPx) / h).coerceIn(0f, 1f)
-                                        val targetIdx = PdfCoreEngine.findNearestWordIndexInReadingOrder(
-                                            latestWords,
-                                            xNorm,
-                                            yNorm
-                                        )
-                                        if (targetIdx != null) {
-                                            latestRangeChanged(
-                                                minOf(anchorIdx, targetIdx),
-                                                maxOf(anchorIdx, targetIdx)
-                                            )
-                                        }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                            } finally {
-                                latestDragStateChanged(false)
-                            }
-                        }
-                    }
-            )
         }
 
         InteractiveAnnotationCanvasOverlay(
@@ -4317,6 +4488,131 @@ private fun PdfPageCanvasItem(
             onRequestInsertImageAt = onRequestInsertImageAt,
             onEditExistingAnnotation = onEditExistingAnnotation
         )
+
+        // Live auto-sizing translucent comic-book speech bubble preview while typing a comment
+        pendingCommentPin?.let { (pinXNorm, pinYNorm) ->
+            val previewDensity = LocalDensity.current
+            val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val heightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            var previewSizePx by remember { mutableStateOf(IntSize.Zero) }
+            val tailOnRight = pinXNorm > 0.58f
+            val tailInsetPx = with(previewDensity) { (16.dp * pendingCommentStyle.scale).toPx() }
+            val edgePadPx = with(previewDensity) { 6.dp.toPx() }
+            val bubbleW = previewSizePx.width.toFloat()
+            val bubbleH = previewSizePx.height.toFloat()
+            val anchorX = pinXNorm.coerceIn(0.03f, 0.97f) * widthPx
+            val anchorY = pinYNorm.coerceIn(0.04f, 0.97f) * heightPx
+            val rawX = if (tailOnRight && bubbleW > 0f) anchorX - bubbleW + tailInsetPx else anchorX - tailInsetPx
+            val rawY = if (bubbleH > 0f) anchorY - bubbleH else anchorY - with(previewDensity) { 36.dp.toPx() }
+            val maxX = (widthPx - bubbleW - edgePadPx).coerceAtLeast(edgePadPx)
+            val maxY = (heightPx - bubbleH - edgePadPx).coerceAtLeast(edgePadPx)
+            val clampedX = rawX.coerceIn(edgePadPx, maxX).roundToInt()
+            val clampedY = rawY.coerceIn(edgePadPx, maxY).roundToInt()
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(clampedX, clampedY) }
+                    .onSizeChanged { previewSizePx = it }
+            ) {
+                ComicSpeechBubble(
+                    text = pendingCommentText.ifBlank { "Add a comment…" },
+                    style = pendingCommentStyle,
+                    isCallout = pendingCommentIsCallout,
+                    isDarkPaper = colorFilterMode == PdfColorFilterMode.AMOLED_NIGHT,
+                    isSelected = true,
+                    isPreview = true,
+                    pageWidthDp = pageWidthDp,
+                    tailOnRight = tailOnRight
+                )
+            }
+        }
+
+        // Interactive Drag Layer for Start & End PDF Text Selection Teardrop Handles (kept on top so annotations never block handle dragging)
+        if (showWordSelectionHandles &&
+            startHandleWord != null &&
+            endHandleWord != null &&
+            selectedPageWords.isNotEmpty() &&
+            selectedWordStartIndex != null &&
+            selectedWordEndIndex != null
+        ) {
+            val latestWords by rememberUpdatedState(selectedPageWords)
+            val latestStartIdx by rememberUpdatedState(selectedWordStartIndex)
+            val latestEndIdx by rememberUpdatedState(selectedWordEndIndex)
+            val latestStartWord by rememberUpdatedState(startHandleWord)
+            val latestEndWord by rememberUpdatedState(endHandleWord)
+            val latestRangeChanged by rememberUpdatedState(onSelectionRangeChanged)
+            val latestDragStateChanged by rememberUpdatedState(onSelectionDragStateChanged)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(docId, pageIndex, showWordSelectionHandles) {
+                        val hitRadiusPx = 44.dp.toPx()
+                        val handleDropOffsetPx = 12.dp.toPx()
+                        val fingerLiftPx = 14.dp.toPx()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (latestWords.isEmpty()) return@awaitEachGesture
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            val sw = latestStartWord
+                            val ew = latestEndWord
+                            val startHandlePos = Offset(
+                                sw.leftNorm * w - 5.dp.toPx(),
+                                (sw.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
+                            )
+                            val endHandlePos = Offset(
+                                ew.rightNorm * w + 5.dp.toPx(),
+                                (ew.bottomNorm * h + handleDropOffsetPx).coerceAtMost(h)
+                            )
+                            val distStart = (down.position - startHandlePos).getDistance()
+                            val distEnd = (down.position - endHandlePos).getDistance()
+                            val draggingStart = when {
+                                distStart <= hitRadiusPx && distEnd <= hitRadiusPx -> distStart <= distEnd
+                                distStart <= hitRadiusPx -> true
+                                distEnd <= hitRadiusPx -> false
+                                else -> null
+                            }
+                            if (draggingStart == null) {
+                                return@awaitEachGesture
+                            }
+
+                            down.consume()
+                            val anchorIdx = (if (draggingStart) latestEndIdx else latestStartIdx)
+                                .coerceIn(0, latestWords.lastIndex)
+                            latestDragStateChanged(true)
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val activeChange = event.changes.firstOrNull { it.id == down.id }
+                                        ?: event.changes.firstOrNull()
+                                    if (activeChange != null && activeChange.pressed) {
+                                        activeChange.consume()
+                                        if (latestWords.isNotEmpty()) {
+                                            val safeAnchor = anchorIdx.coerceIn(0, latestWords.lastIndex)
+                                            val xNorm = (activeChange.position.x / w).coerceIn(0f, 1f)
+                                            val yNorm = ((activeChange.position.y - fingerLiftPx) / h).coerceIn(0f, 1f)
+                                            val targetIdx = PdfCoreEngine.findNearestWordIndexInReadingOrder(
+                                                latestWords,
+                                                xNorm,
+                                                yNorm
+                                            )
+                                            if (targetIdx != null) {
+                                                latestRangeChanged(
+                                                    minOf(safeAnchor, targetIdx),
+                                                    maxOf(safeAnchor, targetIdx)
+                                                )
+                                            }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                latestDragStateChanged(false)
+                            }
+                        }
+                    }
+            )
+        }
     }
 }
 

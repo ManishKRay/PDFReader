@@ -84,7 +84,7 @@ data class UserSettings(
     val showSearchButton: Boolean = true,
     val showBookmarksButton: Boolean = true,
     val defaultZoom: Float = 1.0f,
-    val maxZoom: Float = 4.0f,
+    val maxZoom: Float = 8.0f,
     val showZoomIndicator: Boolean = false,
     val cleanFullScreenMode: Boolean = true,
     val linkedGoogleAccounts: List<LinkedGoogleAccount> = emptyList(),
@@ -181,7 +181,7 @@ class SettingsRepository(private val context: Context) {
             showSearchButton = prefs[Keys.SHOW_SEARCH_BUTTON] ?: true,
             showBookmarksButton = prefs[Keys.SHOW_BOOKMARKS_BUTTON] ?: true,
             defaultZoom = (prefs[Keys.DEFAULT_ZOOM] ?: 1.0f).coerceIn(1.0f, 2.5f),
-            maxZoom = (prefs[Keys.MAX_ZOOM] ?: 4.0f).coerceIn(2.5f, 6.0f),
+            maxZoom = (prefs[Keys.MAX_ZOOM] ?: 8.0f).coerceIn(2.5f, 10.0f),
             showZoomIndicator = prefs[Keys.SHOW_ZOOM_INDICATOR] ?: false,
             cleanFullScreenMode = prefs[Keys.CLEAN_FULLSCREEN_MODE] ?: true,
             linkedGoogleAccounts = parseLinkedAccounts(prefs[Keys.LINKED_GOOGLE_ACCOUNTS]),
@@ -480,7 +480,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setMaxZoom(zoom: Float) {
-        context.folioDataStore.edit { it[Keys.MAX_ZOOM] = zoom.coerceIn(2.5f, 6.0f) }
+        context.folioDataStore.edit { it[Keys.MAX_ZOOM] = zoom.coerceIn(2.5f, 10.0f) }
     }
 
     suspend fun setShowZoomIndicator(show: Boolean) {

@@ -895,8 +895,8 @@ class AudiobookController(private val context: Context) {
         }
 
         val strongMatches = scored.filter { it.third.second }
-        if (strongMatches.isNotEmpty()) {
-            val best = strongMatches.maxByOrNull { it.third.first }!!
+        val best = strongMatches.maxByOrNull { it.third.first }
+        if (best != null) {
             val anchorIdx = best.first
             val cluster = strongMatches
                 .filter { kotlin.math.abs(it.first - anchorIdx) <= 3 }

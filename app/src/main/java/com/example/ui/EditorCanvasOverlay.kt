@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NorthEast
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -83,6 +85,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -95,15 +98,18 @@ import org.json.JSONObject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -112,7 +118,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -121,11 +129,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AnnotationEntity
 import com.example.data.AnnotationType
+import com.example.engine.CommentBubbleStyle
 import com.example.engine.PdfCoreEngine
 import com.example.engine.PdfFontManager
 import com.example.engine.PdfTextStyleMeta
@@ -168,6 +179,135 @@ private val TextInkSwatches: List<Pair<String, Long>> = listOf(
 private fun parseStrokeWidth(extra: String, fallback: Float = 5.5f): Float {
     if (!extra.startsWith("sw:")) return fallback
     return extra.removePrefix("sw:").toFloatOrNull()?.coerceIn(2f, 24f) ?: fallback
+}
+
+/**
+ * Translucent, comic-book style speech bubble that auto-sizes cleanly to its text content
+ * while allowing PDF ink underneath to remain readable.
+ */
+@Composable
+internal fun ComicSpeechBubble(
+    text: String,
+    style: CommentBubbleStyle,
+    isCallout: Boolean,
+    isDarkPaper: Boolean,
+    isSelected: Boolean,
+    isPreview: Boolean,
+    pageWidthDp: Dp,
+    tailOnRight: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val scale = style.scale.coerceIn(0.65f, 2.1f)
+    val maxWidthNorm = style.maxWidthNorm.coerceIn(0.22f, 0.88f)
+    val safePageWidth = pageWidthDp.coerceAtLeast(140.dp)
+    val maxBubbleWidth = (safePageWidth * maxWidthNorm).coerceIn(88.dp, (safePageWidth - 14.dp).coerceAtLeast(88.dp))
+    val minBubbleWidth = (54.dp * scale).coerceIn(44.dp, maxBubbleWidth)
+    val tailHeightDp = (9.dp * scale).coerceIn(6.dp, 16.dp)
+    val padH = (9.dp * scale).coerceIn(6.dp, 18.dp)
+    val padV = (6.dp * scale).coerceIn(4.dp, 13.dp)
+    val fontSizeSp = (11.5f * scale).coerceIn(8f, 24f)
+    val lineHeightSp = (15.2f * scale).coerceIn(11f, 30f)
+
+    val fillColor = when {
+        isDarkPaper && isCallout -> Color(0x9E142236)
+        isDarkPaper -> Color(0x9E262318)
+        isCallout -> Color(0xA4EBF5FF)
+        else -> Color(0xA6FFFDF0)
+    }
+    val strokeColor = when {
+        isSelected || isPreview -> Color(0xFF2563EB)
+        isDarkPaper && isCallout -> Color(0xD67DD3FC)
+        isDarkPaper -> Color(0xD6FDE047)
+        isCallout -> Color(0xD61B2A4A)
+        else -> Color(0xD6262626)
+    }
+    val textColor = when {
+        isDarkPaper && isCallout -> Color(0xFFEAF3FF)
+        isDarkPaper -> Color(0xFFFAF6E8)
+        isCallout -> Color(0xFF121826)
+        else -> Color(0xFF141414)
+    }
+
+    Box(
+        modifier = modifier
+            .widthIn(min = minBubbleWidth, max = maxBubbleWidth)
+            .wrapContentSize()
+            .drawBehind {
+                val w = size.width
+                val h = size.height
+                if (w < 8f || h < 8f) return@drawBehind
+                val tailH = tailHeightDp.toPx().coerceAtMost(h * 0.36f)
+                val bodyH = (h - tailH).coerceAtLeast(12f)
+                val r = (11.dp * scale).toPx().coerceAtMost(min(w / 3f, bodyH / 3f)).coerceAtLeast(4f)
+                val tailBaseW = (11.dp * scale).toPx().coerceAtMost((w - r * 2f).coerceAtLeast(6f) * 0.5f)
+                val tailOffset = (8.dp * scale).toPx()
+                val tailSkew = (4.dp * scale).toPx()
+
+                fun buildBubblePath(dx: Float, dy: Float): Path = Path().apply {
+                    moveTo(r + dx, dy)
+                    lineTo(w - r + dx, dy)
+                    quadraticTo(w + dx, dy, w + dx, r + dy)
+                    lineTo(w + dx, bodyH - r + dy)
+                    quadraticTo(w + dx, bodyH + dy, w - r + dx, bodyH + dy)
+
+                    if (tailOnRight) {
+                        val rightBase = (w - r - tailOffset).coerceAtLeast(r + tailBaseW + 1f).coerceAtMost(w - r)
+                        val leftBase = (rightBase - tailBaseW).coerceAtLeast(r)
+                        val tipX = (rightBase + tailSkew).coerceAtMost(w - r * 0.35f)
+                        lineTo(rightBase + dx, bodyH + dy)
+                        lineTo(tipX + dx, h + dy)
+                        lineTo(leftBase + dx, bodyH + dy)
+                    } else {
+                        val leftBase = (r + tailOffset).coerceAtMost((w - r - tailBaseW).coerceAtLeast(r))
+                        val rightBase = (leftBase + tailBaseW).coerceAtMost(w - r)
+                        val tipX = (leftBase - tailSkew).coerceAtLeast(r * 0.35f)
+                        lineTo(rightBase + dx, bodyH + dy)
+                        lineTo(tipX + dx, h + dy)
+                        lineTo(leftBase + dx, bodyH + dy)
+                    }
+
+                    lineTo(r + dx, bodyH + dy)
+                    quadraticTo(dx, bodyH + dy, dx, bodyH - r + dy)
+                    lineTo(dx, r + dy)
+                    quadraticTo(dx, dy, r + dx, dy)
+                    close()
+                }
+
+                // Subtle comic ink shadow
+                val shadowOffset = (1.6.dp * scale).toPx().coerceAtMost(3.dp.toPx())
+                drawPath(
+                    path = buildBubblePath(shadowOffset, shadowOffset),
+                    color = Color.Black.copy(alpha = if (isDarkPaper) 0.28f else 0.14f)
+                )
+
+                val mainPath = buildBubblePath(0f, 0f)
+                drawPath(path = mainPath, color = fillColor)
+                drawPath(
+                    path = mainPath,
+                    color = strokeColor,
+                    style = Stroke(
+                        width = (if (isSelected || isPreview) 1.9.dp else 1.4.dp).toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = if (isPreview) PathEffect.dashPathEffect(floatArrayOf(9f, 5f), 0f) else null
+                    )
+                )
+            }
+            .padding(
+                start = padH,
+                end = padH,
+                top = padV,
+                bottom = padV + tailHeightDp
+            )
+    ) {
+        Text(
+            text = text.ifBlank { "Comment…" },
+            color = if (isPreview && text.isBlank()) textColor.copy(alpha = 0.55f) else textColor,
+            fontSize = fontSizeSp.sp,
+            lineHeight = lineHeightSp.sp,
+            fontWeight = if (isCallout) FontWeight.SemiBold else FontWeight.Medium
+        )
+    }
 }
 
 @Composable
@@ -232,8 +372,18 @@ fun InteractiveAnnotationCanvasOverlay(
     val latestSnapToShape by rememberUpdatedState(snapToShapeEnabled)
     val latestWordBoxes by rememberUpdatedState(pageWordBoxes)
 
-    if (!isEditModeOpen && selectedAnnotationId != null) {
-        onSelectAnnotationId(null)
+    LaunchedEffect(isEditModeOpen, annotations, selectedAnnotationId) {
+        val currentId = selectedAnnotationId ?: return@LaunchedEffect
+        val selectedAnn = annotations.firstOrNull { it.id == currentId }
+        if (selectedAnn == null) {
+            latestSelectAnn(null)
+        } else if (!isEditModeOpen) {
+            val selType = AnnotationType.entries.firstOrNull { it.name == selectedAnn.type }
+            val isComicComment = selType == AnnotationType.STICKY_NOTE || selType == AnnotationType.SHAPE_CALLOUT
+            if (!isComicComment) {
+                latestSelectAnn(null)
+            }
+        }
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -492,10 +642,12 @@ fun InteractiveAnnotationCanvasOverlay(
                                 val y1 = ((s.y / h) - stripH / 2f).coerceIn(0.01f, 1f - stripH)
                                 latestAddAnnotation(type, x1, y1, stripW, stripH, "", "", "")
                             } else {
-                                val x1 = (min(s.x, e.x) / w).coerceIn(0f, 0.96f)
+                                val x1 = (min(s.x, e.x) / w).coerceIn(0f, 0.94f)
                                 val y1 = (min(s.y, e.y) / h).coerceIn(0f, 0.96f)
-                                val wNorm = (abs(e.x - s.x) / w).coerceIn(0.06f, 1f - x1)
-                                val hNorm = (abs(e.y - s.y) / h).coerceIn(0.024f, 1f - y1)
+                                val maxW = (1f - x1).coerceAtLeast(0.06f)
+                                val maxH = (1f - y1).coerceAtLeast(0.024f)
+                                val wNorm = (abs(e.x - s.x) / w).coerceIn(0.06f, maxW)
+                                val hNorm = (abs(e.y - s.y) / h).coerceIn(0.024f, maxH)
                                 latestAddAnnotation(type, x1, y1, wNorm, hNorm, "", "", "")
                             }
                         }
@@ -527,20 +679,31 @@ fun InteractiveAnnotationCanvasOverlay(
 
                 when (type) {
                     AnnotationType.HIGHLIGHT -> {
-                        if (isDarkPaperFilter) {
-                            drawRoundRect(
-                                color = solidColor.copy(alpha = (colorAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
+                        val rgb = (ann.colorArgb.toInt()) and 0x00FFFFFF
+                        val r = (rgb ushr 16) and 0xFF
+                        val g = (rgb ushr 8) and 0xFF
+                        val b = rgb and 0xFF
+                        val isYellow = r >= 225 && g >= 185 && b <= 115
+                        if (isYellow) {
+                            val effAlpha = if (isDarkPaperFilter) 0.72f else colorAlpha.coerceIn(0.85f, 1.0f)
+                            drawRect(
+                                color = Color(0xFFFFD600).copy(alpha = effAlpha),
                                 topLeft = Offset(left, top),
                                 size = Size(rw, rh),
-                                cornerRadius = CornerRadius(3f, 3f)
+                                blendMode = if (isDarkPaperFilter) BlendMode.SrcOver else BlendMode.Multiply
+                            )
+                        } else if (isDarkPaperFilter) {
+                            drawRect(
+                                color = solidColor.copy(alpha = (colorAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
+                                topLeft = Offset(left, top),
+                                size = Size(rw, rh)
                             )
                         } else {
                             // Multiply directly against the PDF bitmap in the parent offscreen layer: white turns vivid highlighter color, black text stays 100% pure crisp black!
-                            drawRoundRect(
+                            drawRect(
                                 color = solidColor.copy(alpha = colorAlpha),
                                 topLeft = Offset(left, top),
                                 size = Size(rw, rh),
-                                cornerRadius = CornerRadius(3f, 3f),
                                 blendMode = BlendMode.Multiply
                             )
                         }
@@ -679,19 +842,30 @@ fun InteractiveAnnotationCanvasOverlay(
                         val bh = (box.bottomNorm - box.topNorm) * h
                         when (activeTool) {
                             EditorToolMode.HIGHLIGHT -> {
-                                if (isDarkPaperFilter) {
-                                    drawRoundRect(
-                                        color = solidCol.copy(alpha = (colAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
+                                val rgb = (activeColorArgb.toInt()) and 0x00FFFFFF
+                                val r = (rgb ushr 16) and 0xFF
+                                val g = (rgb ushr 8) and 0xFF
+                                val b = rgb and 0xFF
+                                val isYellow = r >= 225 && g >= 185 && b <= 115
+                                if (isYellow) {
+                                    val effAlpha = if (isDarkPaperFilter) 0.72f else colAlpha.coerceIn(0.85f, 1.0f)
+                                    drawRect(
+                                        color = Color(0xFFFFD600).copy(alpha = effAlpha),
                                         topLeft = Offset(bl, bt),
                                         size = Size(bw, bh),
-                                        cornerRadius = CornerRadius(3f, 3f)
+                                        blendMode = if (isDarkPaperFilter) BlendMode.SrcOver else BlendMode.Multiply
+                                    )
+                                } else if (isDarkPaperFilter) {
+                                    drawRect(
+                                        color = solidCol.copy(alpha = (colAlpha * 0.45f).coerceIn(0.22f, 0.48f)),
+                                        topLeft = Offset(bl, bt),
+                                        size = Size(bw, bh)
                                     )
                                 } else {
-                                    drawRoundRect(
+                                    drawRect(
                                         color = solidCol.copy(alpha = colAlpha),
                                         topLeft = Offset(bl, bt),
                                         size = Size(bw, bh),
-                                        cornerRadius = CornerRadius(3f, 3f),
                                         blendMode = BlendMode.Multiply
                                     )
                                 }
@@ -732,8 +906,10 @@ fun InteractiveAnnotationCanvasOverlay(
         }
 
         // Interactive Direct In-Place Object Layer (Inline PDF Text Edit, Form Fill, Text Box, Sticky Note, Stamp, Image, Signature)
+        val density = LocalDensity.current
         annotations.forEach { ann ->
             val type = AnnotationType.entries.firstOrNull { it.name == ann.type } ?: return@forEach
+            val isComicComment = type == AnnotationType.STICKY_NOTE || type == AnnotationType.SHAPE_CALLOUT
             val isImageSignature = type == AnnotationType.SIGNATURE &&
                 ann.extraPathOrLabel.isNotBlank() && !ann.extraPathOrLabel.startsWith("sw:")
             val isVectorSignature = type == AnnotationType.SIGNATURE && !isImageSignature
@@ -749,7 +925,8 @@ fun InteractiveAnnotationCanvasOverlay(
 
             if (!isObjectLayer) return@forEach
 
-            val isSelected = isEditModeOpen && selectedAnnotationId == ann.id
+            key(ann.id) {
+            val isSelected = selectedAnnotationId == ann.id && (isEditModeOpen || isComicComment)
             var liveDx by remember(ann.id, ann.xNorm) { mutableFloatStateOf(0f) }
             var liveDy by remember(ann.id, ann.yNorm) { mutableFloatStateOf(0f) }
 
@@ -757,6 +934,241 @@ fun InteractiveAnnotationCanvasOverlay(
             val offsetY = (ann.yNorm * heightPx + liveDy).roundToInt()
             val boxWidthDp = (pageWidthDp * ann.widthNorm).coerceAtLeast(36.dp)
             val boxHeightDp = (pageHeightDp * ann.heightNorm).coerceAtLeast(18.dp)
+
+            if (isComicComment) {
+                val baseStyle = remember(ann.extraPathOrLabel) {
+                    CommentBubbleStyle.fromJson(ann.extraPathOrLabel)
+                }
+                var liveResizeScale by remember(ann.id, ann.extraPathOrLabel) { mutableFloatStateOf(baseStyle.scale) }
+                var liveResizeWidthNorm by remember(ann.id, ann.extraPathOrLabel) { mutableFloatStateOf(baseStyle.maxWidthNorm) }
+                var bubbleSizePx by remember(ann.id) { mutableStateOf(IntSize.Zero) }
+                val latestAnn by rememberUpdatedState(ann)
+                val latestSelectedId by rememberUpdatedState(selectedAnnotationId)
+
+                val effectiveStyle = CommentBubbleStyle(
+                    scale = liveResizeScale,
+                    maxWidthNorm = liveResizeWidthNorm
+                )
+                val tailOnRight = ann.xNorm > 0.58f
+                val tailAnchorInsetPx = with(density) { (16.dp * effectiveStyle.scale).toPx() }
+                val edgePadPx = with(density) { 6.dp.toPx() }
+                val bubbleW = bubbleSizePx.width.toFloat()
+                val bubbleH = bubbleSizePx.height.toFloat()
+
+                val anchorX = ann.xNorm * widthPx + liveDx
+                val anchorY = ann.yNorm * heightPx + liveDy
+                val rawBubbleX = if (tailOnRight && bubbleW > 0f) {
+                    anchorX - bubbleW + tailAnchorInsetPx
+                } else {
+                    anchorX - tailAnchorInsetPx
+                }
+                val rawBubbleY = if (bubbleH > 0f) anchorY - bubbleH else anchorY - with(density) { 36.dp.toPx() }
+                val maxAllowedX = (widthPx - bubbleW - edgePadPx).coerceAtLeast(edgePadPx)
+                val maxAllowedY = (heightPx - bubbleH - edgePadPx).coerceAtLeast(edgePadPx)
+                val clampedX = rawBubbleX.coerceIn(edgePadPx, maxAllowedX).roundToInt()
+                val clampedY = rawBubbleY.coerceIn(edgePadPx, maxAllowedY).roundToInt()
+
+                val pillHeightPx = with(density) { 42.dp.toPx() }
+                val showPillBelow = clampedY < pillHeightPx
+                val tailHeightDp = (9.dp * effectiveStyle.scale).coerceIn(6.dp, 16.dp)
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(clampedX, clampedY) }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .onSizeChanged { bubbleSizePx = it }
+                            .pointerInput(ann.id, widthPx, heightPx) {
+                                detectTapGestures {
+                                    if (latestSelectedId == ann.id) {
+                                        onEditExistingAnnotation(latestAnn)
+                                    } else {
+                                        latestSelectAnn(ann.id)
+                                    }
+                                }
+                            }
+                            .pointerInput(ann.id, ann.xNorm, ann.yNorm, widthPx, heightPx, isSelected, isEditModeOpen) {
+                                if (isSelected || isEditModeOpen) {
+                                    detectDragGestures(
+                                        onDragStart = { latestSelectAnn(ann.id) },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            liveDx += dragAmount.x
+                                            liveDy += dragAmount.y
+                                        },
+                                        onDragEnd = {
+                                            val dxNorm = liveDx / widthPx
+                                            val dyNorm = liveDy / heightPx
+                                            liveDx = 0f
+                                            liveDy = 0f
+                                            if (abs(dxNorm) > 0.002f || abs(dyNorm) > 0.002f) {
+                                                val cur = latestAnn
+                                                onUpdateAnnotation(
+                                                    cur.copy(
+                                                        xNorm = (cur.xNorm + dxNorm).coerceIn(0.03f, 0.97f),
+                                                        yNorm = (cur.yNorm + dyNorm).coerceIn(0.04f, 0.97f)
+                                                    )
+                                                )
+                                            }
+                                        },
+                                        onDragCancel = {
+                                            liveDx = 0f
+                                            liveDy = 0f
+                                        }
+                                    )
+                                }
+                            }
+                            .testTag("comic_comment_bubble_${ann.id}")
+                    ) {
+                        ComicSpeechBubble(
+                            text = ann.textContent.ifBlank {
+                                if (type == AnnotationType.SHAPE_CALLOUT && !ann.extraPathOrLabel.trimStart().startsWith("{")) {
+                                    ann.extraPathOrLabel
+                                } else ""
+                            },
+                            style = effectiveStyle,
+                            isCallout = type == AnnotationType.SHAPE_CALLOUT,
+                            isDarkPaper = isDarkPaperFilter,
+                            isSelected = isSelected,
+                            isPreview = false,
+                            pageWidthDp = pageWidthDp,
+                            tailOnRight = tailOnRight
+                        )
+
+                        // Bottom-right corner drag-resize handle (adjusts width + scale smoothly)
+                        if (isSelected) {
+                            val scaleDragUnitPx = with(density) { 170.dp.toPx().coerceAtLeast(120f) }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .offset(x = 11.dp, y = -(tailHeightDp - 11.dp))
+                                    .size(36.dp)
+                                    .pointerInput(ann.id, widthPx, heightPx, baseStyle) {
+                                        var accDx = 0f
+                                        var accDy = 0f
+                                        detectDragGestures(
+                                            onDragStart = {
+                                                accDx = 0f
+                                                accDy = 0f
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                accDx += dragAmount.x
+                                                accDy += dragAmount.y
+                                                liveResizeWidthNorm = (baseStyle.maxWidthNorm + accDx / widthPx)
+                                                    .coerceIn(0.22f, 0.88f)
+                                                liveResizeScale = (baseStyle.scale + accDy / scaleDragUnitPx)
+                                                    .coerceIn(0.65f, 2.1f)
+                                            },
+                                            onDragEnd = {
+                                                val committed = CommentBubbleStyle(
+                                                    scale = liveResizeScale,
+                                                    maxWidthNorm = liveResizeWidthNorm
+                                                )
+                                                onUpdateAnnotation(
+                                                    latestAnn.copy(extraPathOrLabel = committed.toJson())
+                                                )
+                                            },
+                                            onDragCancel = {
+                                                liveResizeScale = baseStyle.scale
+                                                liveResizeWidthNorm = baseStyle.maxWidthNorm
+                                            }
+                                        )
+                                    }
+                                    .testTag("comment_resize_handle_${ann.id}")
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color(0xFF2563EB),
+                                    contentColor = Color.White,
+                                    border = BorderStroke(1.5.dp, Color.White),
+                                    shadowElevation = 4.dp,
+                                    modifier = Modifier.size(22.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.OpenInFull,
+                                            contentDescription = "Resize comment",
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Floating Comment Controls Pill (Smaller −, Larger +, Edit, Delete)
+                    if (isSelected) {
+                        val pillOffsetY = if (showPillBelow) {
+                            (bubbleSizePx.height + with(density) { 4.dp.toPx() }).roundToInt()
+                        } else {
+                            (-with(density) { 40.dp.toPx() }).roundToInt()
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            tonalElevation = 0.dp,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .offset { IntOffset(0, pillOffsetY) }
+                                .testTag("comment_controls_pill_${ann.id}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        val next = CommentBubbleStyle(
+                                            scale = (effectiveStyle.scale - 0.15f).coerceAtLeast(0.65f),
+                                            maxWidthNorm = (effectiveStyle.maxWidthNorm - 0.05f).coerceAtLeast(0.24f)
+                                        )
+                                        liveResizeScale = next.scale
+                                        liveResizeWidthNorm = next.maxWidthNorm
+                                        onUpdateAnnotation(latestAnn.copy(extraPathOrLabel = next.toJson()))
+                                    },
+                                    modifier = Modifier.size(32.dp).testTag("comment_smaller_${ann.id}")
+                                ) {
+                                    Icon(Icons.Default.Remove, contentDescription = "Smaller comment", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val next = CommentBubbleStyle(
+                                            scale = (effectiveStyle.scale + 0.15f).coerceAtMost(2.1f),
+                                            maxWidthNorm = (effectiveStyle.maxWidthNorm + 0.05f).coerceAtMost(0.88f)
+                                        )
+                                        liveResizeScale = next.scale
+                                        liveResizeWidthNorm = next.maxWidthNorm
+                                        onUpdateAnnotation(latestAnn.copy(extraPathOrLabel = next.toJson()))
+                                    },
+                                    modifier = Modifier.size(32.dp).testTag("comment_larger_${ann.id}")
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Larger comment", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = { onEditExistingAnnotation(latestAnn) },
+                                    modifier = Modifier.size(32.dp).testTag("comment_edit_${ann.id}")
+                                ) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Edit comment", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        latestSelectAnn(null)
+                                        onDeleteAnnotation(ann.id)
+                                    },
+                                    modifier = Modifier.size(32.dp).testTag("comment_delete_${ann.id}")
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete comment", tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
 
             val interactiveMod = if (isEditModeOpen) {
                 Modifier
@@ -910,81 +1322,6 @@ fun InteractiveAnnotationCanvasOverlay(
                         }
                     }
 
-                    type == AnnotationType.STICKY_NOTE -> {
-                        val commentTapMod = if (!isEditModeOpen) {
-                            Modifier.clickable { onEditExistingAnnotation(ann) }
-                        } else {
-                            interactiveMod
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .offset(x = (-17).dp, y = (-17).dp)
-                                .then(commentTapMod)
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val r = size.minDimension * 0.36f
-                                if (isSelected) {
-                                    drawCircle(
-                                        color = Color(0xFF2563EB),
-                                        radius = size.minDimension * 0.47f,
-                                        style = Stroke(
-                                            width = 2.dp.toPx(),
-                                            pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
-                                                floatArrayOf(6f, 5f), 0f
-                                            )
-                                        )
-                                    )
-                                }
-                                drawCircle(
-                                    color = Color(0xDDFACC15),
-                                    radius = r
-                                )
-                                drawCircle(
-                                    color = Color(0xAAFFFFFF),
-                                    radius = r,
-                                    style = Stroke(width = 1.2.dp.toPx())
-                                )
-                                // Crisp speech-bubble text lines inside the pin
-                                val lineW = r * 0.95f
-                                val lineLeft = center.x - lineW / 2f
-                                drawLine(
-                                    color = Color.White,
-                                    start = Offset(lineLeft, center.y - r * 0.22f),
-                                    end = Offset(lineLeft + lineW, center.y - r * 0.22f),
-                                    strokeWidth = 1.8.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                                drawLine(
-                                    color = Color.White,
-                                    start = Offset(lineLeft, center.y + r * 0.22f),
-                                    end = Offset(lineLeft + lineW * 0.72f, center.y + r * 0.22f),
-                                    strokeWidth = 1.8.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                            }
-                        }
-                    }
-
-                    type == AnnotationType.SHAPE_CALLOUT -> {
-                        Surface(
-                            modifier = Modifier
-                                .then(selectionBorder)
-                                .then(interactiveMod),
-                            color = Color(0xCCDBEAFE),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else Color(0xFF1B2A4A))
-                        ) {
-                            Text(
-                                text = ann.textContent.ifBlank { ann.extraPathOrLabel },
-                                color = Color(0xFF181C24),
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
                     type == AnnotationType.STAMP -> {
                         val stampColor = Color((ann.colorArgb.toInt()) or 0xFF000000.toInt())
                         Surface(
@@ -1119,6 +1456,8 @@ fun InteractiveAnnotationCanvasOverlay(
                     }
                 }
             }
+            } // end else (non-comic object)
+            } // end key(ann.id)
         }
     }
 }

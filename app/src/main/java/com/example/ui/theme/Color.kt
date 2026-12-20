@@ -88,7 +88,7 @@ val SepiaOutline = Color(0xFFCBBBA0)
 val SepiaOutlineVariant = Color(0xFFE0D3BC)
 
 // Annotation Highlighter & Ink Swatches
-val HighlightYellow = Color(0xCCFFCA00)
+val HighlightYellow = Color(0xFFFFD600)
 val HighlightGreen = Color(0xCC22C55E)
 val HighlightBlue = Color(0xCC38BDF8)
 val HighlightPink = Color(0xCCF472B6)
